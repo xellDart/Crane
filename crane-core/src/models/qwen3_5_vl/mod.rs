@@ -8,6 +8,8 @@
 //! Public API mirrors the (trimmed) `qwen3_vl` backbone so a retrieval head can drive
 //! it the same way. See `model.rs` for the port and the parity notes.
 
+#[cfg(feature = "cuda")]
+mod fast;
 mod model;
 
 pub use model::{

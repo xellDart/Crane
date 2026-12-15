@@ -52,6 +52,9 @@ pub struct ColQwen3_5Config {
     /// colpali default is False → keep all token embeddings on the doc side.
     #[serde(default)]
     pub mask_non_image_embeddings: bool,
+    /// EVIE Prefix-MRL checkpoints: imply bidirectional full attention.
+    #[serde(default)]
+    pub mrl_prefix: bool,
 }
 
 fn default_dim() -> usize {
@@ -96,6 +99,18 @@ pub struct ColQwen3_5Emb {
     dtype: DType,
     img_mean: Tensor,
     img_std: Tensor,
+    prompt_cache: Vec<PagePrompt>,
+    #[cfg(feature = "cuda")]
+    uploader: crate::fused_ops::Uploader,
+}
+
+/// Everything about a page prompt that depends only on its grid.
+struct PagePrompt {
+    grid: [u32; 3],
+    input_ids: Vec<u32>,
+    embeds: Tensor,
+    cos: Tensor,
+    sin: Tensor,
 }
 
 impl ColQwen3_5Emb {
@@ -104,8 +119,12 @@ impl ColQwen3_5Emb {
         let dtype = if bf16 && device.is_cuda() { DType::BF16 } else { DType::F32 };
 
         let base = path.as_ref();
-        let config: ColQwen3_5Config =
+        let mut config: ColQwen3_5Config =
             serde_json::from_str(&std::fs::read_to_string(base.join("config.json"))?)?;
+        if config.mrl_prefix {
+            config.text_config.is_causal = false;
+        }
+        config.text_config.fused = true;
         let proc_cfg: ProcessorConfig =
             serde_json::from_str(&std::fs::read_to_string(base.join("processor_config.json"))?)?;
         let proc = proc_cfg.image_processor;
@@ -133,7 +152,7 @@ impl ColQwen3_5Emb {
             linear(config.text_config.hidden_size, config.dim, vb.pp("custom_text_proj"))?;
 
         println!("Initializing M-RoPE...");
-        let mrope = MRoPE::new(&config.text_config, &device, dtype)?;
+        let mrope = MRoPE::new(&config.text_config, &device, if decoder.is_fused() { DType::F32 } else { dtype })?;
 
         let img_mean = Tensor::new(
             &[proc.image_mean[0] as f32, proc.image_mean[1] as f32, proc.image_mean[2] as f32],
@@ -165,6 +184,9 @@ impl ColQwen3_5Emb {
             dtype,
             img_mean,
             img_std,
+            prompt_cache: Vec::new(),
+            #[cfg(feature = "cuda")]
+            uploader: Default::default(),
         })
     }
 
@@ -249,25 +271,36 @@ impl ColQwen3_5Emb {
         let w_m = grid[2] / merge;
         let n_vis_tokens = (t * h_m * w_m) as usize;
 
-        let prompt = self.build_visual_prompt(n_vis_tokens);
-        let input_ids = self
-            .tokenizer
-            .encode(prompt.as_str(), false)
-            .map_err(|e| E::msg(format!("Tokenizer: {}", e)))?
-            .get_ids()
-            .to_vec();
-
-        let input_embeds = self.merge_embeddings(&input_ids, &image_embeds)?;
-
-        let grid_rows = [grid.to_vec()];
-        let (t_pos, h_pos, w_pos) = self.compute_mrope_positions(&input_ids, &grid_rows);
-        let (cos, sin) = self.mrope.forward_positions(&t_pos, &h_pos, &w_pos)?;
+        // Prompt ids, text embeddings and M-RoPE tables only depend on the page grid.
+        let hit = match self.prompt_cache.iter().position(|c| c.grid == grid) {
+            Some(i) => i,
+            None => {
+                let prompt = self.build_visual_prompt(n_vis_tokens);
+                let input_ids = self
+                    .tokenizer
+                    .encode(prompt.as_str(), false)
+                    .map_err(|e| E::msg(format!("Tokenizer: {}", e)))?
+                    .get_ids()
+                    .to_vec();
+                let (t_pos, h_pos, w_pos) = self.compute_mrope_positions(&input_ids, &[grid.to_vec()]);
+                let (cos, sin) = self.mrope.forward_positions(&t_pos, &h_pos, &w_pos)?;
+                let ids = Tensor::new(input_ids.as_slice(), &self.device)?.unsqueeze(0)?;
+                let embeds = self.decoder.embed(&ids)?;
+                if self.prompt_cache.len() >= 4 {
+                    self.prompt_cache.remove(0);
+                }
+                self.prompt_cache.push(PagePrompt { grid, input_ids, embeds, cos, sin });
+                self.prompt_cache.len() - 1
+            }
+        };
+        let PagePrompt { input_ids, embeds, cos, sin, .. } = &self.prompt_cache[hit];
+        let input_embeds = self.merge_embeddings(input_ids, embeds, &image_embeds)?;
 
         if profile {
             self.device.synchronize()?;
         }
         let t_dec0 = std::time::Instant::now();
-        let (hidden, _) = self.decoder.forward_hidden(input_embeds, &cos, &sin, None)?;
+        let (hidden, _) = self.decoder.forward_hidden(input_embeds, cos, sin, None)?;
         if profile {
             self.device.synchronize()?;
         }
@@ -282,10 +315,12 @@ impl ColQwen3_5Emb {
                 t_dec * 1e3
             );
             super::super::qwen3_5_vl::gdn_prof_report();
+            #[cfg(feature = "cuda")]
+            crate::fused_ops::kprof_report();
         }
         // colpali default keeps all tokens; only mask when explicitly enabled.
         let emb = if self.config.mask_non_image_embeddings {
-            let mask = self.image_token_mask(&input_ids)?; // (seq, 1)
+            let mask = self.image_token_mask(input_ids)?; // (seq, 1)
             emb.broadcast_mul(&mask)?
         } else {
             emb
@@ -468,14 +503,13 @@ impl ColQwen3_5Emb {
         (t_pos, h_pos, w_pos)
     }
 
-    fn merge_embeddings(&self, input_ids: &[u32], image_embeds: &Tensor) -> candle_core::Result<Tensor> {
+    fn merge_embeddings(&self, input_ids: &[u32], text_embeds: &Tensor, image_embeds: &Tensor) -> candle_core::Result<Tensor> {
         let image_token = self.config.image_token_id;
         let num_vis_tokens = image_embeds.dim(0)?;
         let hidden_size = image_embeds.dim(1)?;
         let n = input_ids.len();
 
-        let ids_tensor = Tensor::new(input_ids, &self.device)?.unsqueeze(0)?;
-        let mut combined = self.decoder.embed(&ids_tensor)?; // (1, N, H)
+        let mut combined = text_embeds.clone(); // (1, N, H)
 
         let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // (text_pos, vis_offset, len)
         let mut vis_off = 0usize;
@@ -515,11 +549,20 @@ impl ColQwen3_5Emb {
         }
     }
 
-    fn patchify_on_device(&self, dec: DecodedImage) -> Result<(Tensor, Tensor, [u32; 3])> {
+    fn patchify_on_device(&mut self, dec: DecodedImage) -> Result<(Tensor, Tensor, [u32; 3])> {
         let merge_size = self.proc.merge_size;
         let patch_size = self.proc.patch_size;
         let temporal_patch_size = self.proc.temporal_patch_size;
         let DecodedImage { raw, rh, rw } = dec;
+
+        // The grid stays on the CPU: reading it back from the GPU would drain the queue.
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() && self.dtype == DType::BF16 {
+            let img = self.uploader.upload_u8(&raw, (rh, rw, 3), &self.device)?;
+            let px = crate::fused_ops::vis_patchify(&img, &self.img_mean, &self.img_std, patch_size, merge_size, temporal_patch_size)?;
+            let grid = [(2 / temporal_patch_size) as u32, (rh / patch_size) as u32, (rw / patch_size) as u32];
+            return Ok((px, Tensor::from_vec(grid.to_vec(), (1, 3), &Device::Cpu)?, grid));
+        }
 
         let raw_tensor = Tensor::from_vec(raw, (rh, rw, 3), &Device::Cpu)?
             .permute((2, 0, 1))?

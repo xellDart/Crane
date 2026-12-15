@@ -42,3 +42,7 @@ path = "src/gdn_parity.rs"
 [[bin]]
 name = "fp8_test"
 path = "src/fp8_test.rs"
+
+[[bin]]
+name = "page_bench"
+path = "src/page_bench.rs"

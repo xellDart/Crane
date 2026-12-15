@@ -128,6 +128,12 @@ pub struct TextConfig {
     /// Full-attention layers use a sigmoid output gate on the query projection.
     #[serde(default)]
     pub attn_output_gate: bool,
+    /// false = bidirectional full-attention layers (EVIE); GDN layers stay causal.
+    #[serde(default = "default_true")]
+    pub is_causal: bool,
+    /// Allow the fused CUDA decoder (set by heads that only need the final hidden state).
+    #[serde(skip)]
+    pub fused: bool,
 }
 
 impl TextConfig {
@@ -188,6 +194,10 @@ pub struct RopeParameters {
     pub partial_rotary_factor: f64,
     #[serde(default)]
     pub mrope_interleaved: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_partial_rotary_factor() -> f64 {
@@ -374,6 +384,20 @@ impl VisionAttention {
     }
 }
 
+/// Fused vision kernels with an f32 residual (default on). `CRANE_VISION_KERNEL=0` disables.
+#[cfg(feature = "cuda")]
+fn vision_kernel_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRANE_VISION_KERNEL").map(|v| v != "0").unwrap_or(true))
+}
+
+/// HF uses `gelu_pytorch_tanh` in the blocks and exact erf GELU in the merger.
+/// `CRANE_VISION_GELU_HF=0` restores the previous (swapped) activations.
+fn vision_gelu_hf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRANE_VISION_GELU_HF").map(|v| v != "0").unwrap_or(true))
+}
+
 // ── Vision: MLP ──────────────────────────────────────────────────────
 
 struct VisionMLP {
@@ -393,7 +417,8 @@ impl VisionMLP {
         // Empirically the reference vision MLP matches the exact erf GELU
         // (`.gelu()` tanh-approx measurably worsened parity), despite the
         // "gelu_pytorch_tanh" label. Matches the current qwen3_vl tower.
-        let x = self.fc1.forward(x)?.gelu_erf()?;
+        let x = self.fc1.forward(x)?;
+        let x = if vision_gelu_hf() { x.gelu()? } else { x.gelu_erf()? };
         self.fc2.forward(&x)
     }
 }
@@ -467,7 +492,9 @@ impl VisionPatchMerger {
         } else {
             self.norm.forward(&x.reshape(((), merged_dim))?)?
         };
-        self.fc2.forward(&self.fc1.forward(&merged)?.gelu()?)
+        let x = self.fc1.forward(&merged)?;
+        let x = if vision_gelu_hf() { x.gelu_erf()? } else { x.gelu()? };
+        self.fc2.forward(&x)
     }
 }
 
@@ -483,6 +510,9 @@ pub struct VisionModel {
     merger: VisionPatchMerger,
     deepstack_mergers: Vec<VisionPatchMerger>,
     deepstack_indexes: Vec<usize>,
+    /// Recent (grid, pos_embed, cos, sin), f32.
+    #[cfg(feature = "cuda")]
+    grid_cache: std::sync::Mutex<Vec<(Vec<Vec<u32>>, Tensor, Tensor, Tensor)>>,
 }
 
 impl VisionModel {
@@ -523,6 +553,8 @@ impl VisionModel {
             merger,
             deepstack_mergers,
             deepstack_indexes: cfg.deepstack_visual_indexes.clone(),
+            #[cfg(feature = "cuda")]
+            grid_cache: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -533,6 +565,14 @@ impl VisionModel {
         pixel_values: &Tensor,
         grid_thw: &Tensor,
     ) -> candle_core::Result<(Tensor, Vec<Tensor>)> {
+        #[cfg(feature = "cuda")]
+        if pixel_values.device().is_cuda()
+            && pixel_values.dtype() == DType::BF16
+            && self.deepstack_indexes.is_empty()
+            && vision_kernel_on()
+        {
+            return Ok((self.forward_fused(pixel_values, grid_thw)?, Vec::new()));
+        }
         let device = pixel_values.device();
         let mut hidden = self.patch_embed.forward(pixel_values)?;
 
@@ -558,11 +598,66 @@ impl VisionModel {
         Ok((merged, deepstack_features))
     }
 
+    /// Fused CUDA path: bf16 GEMMs + flash-attn, f32 residual stream, biases folded
+    /// into the neighbouring kernels. Closer to the F32 reference than the candle path.
+    #[cfg(feature = "cuda")]
+    fn forward_fused(&self, pixels: &Tensor, grid_thw: &Tensor) -> candle_core::Result<Tensor> {
+        use crate::fused_ops as fo;
+        // Auto-tuned cuBLASLt instead of cuBLAS' default algorithm.
+        let gemm = |x: &Tensor, l: &Linear| fo::lt::lt_linear(x, &fo::lt::LtWeight { w: l.weight().clone(), scale: None });
+        let bias = |l: &Linear| l.bias().cloned().ok_or_else(|| candle_core::Error::Msg("vision: missing bias".into()));
+        let ln = |l: &LayerNorm| -> candle_core::Result<(Tensor, Tensor)> {
+            let b = l.bias().cloned().ok_or_else(|| candle_core::Error::Msg("vision: missing LN bias".into()))?;
+            Ok((l.weight().clone(), b))
+        };
+        // Pages of a document share their grid: reuse positions and rotary tables.
+        let grid = grid_thw.to_vec2::<u32>()?;
+        let mut cache = self.grid_cache.lock().unwrap();
+        let hit = match cache.iter().position(|c| c.0 == grid) {
+            Some(i) => i,
+            None => {
+                let pos = self.fast_pos_embed_interpolate(grid_thw)?.to_dtype(DType::F32)?.contiguous()?;
+                let (cos, sin) = self.rotary_emb.forward(grid_thw, self.spatial_merge_size, pixels.device())?;
+                if cache.len() >= 4 {
+                    cache.remove(0);
+                }
+                cache.push((grid, pos, cos.contiguous()?, sin.contiguous()?));
+                cache.len() - 1
+            }
+        };
+        let (_, pos, cos, sin) = &cache[hit];
+
+        let h = gemm(pixels, &self.patch_embed.proj)?;
+        let res = fo::vis_embed_add(&h, &bias(&self.patch_embed.proj)?, pos)?;
+        let n = res.dim(0)?;
+        let mut pending: Option<(Tensor, Tensor)> = None;
+        for blk in &self.blocks {
+            let (w, b) = ln(&blk.norm1)?;
+            let x = fo::vis_add_ln(&res, pending.as_ref().map(|(a, b)| (a, b)), &w, &b, 1e-6)?;
+            let (nh, hd) = (blk.attn.num_heads, blk.attn.head_dim);
+            let qkv = gemm(&x, &blk.attn.qkv)?;
+            let (q, k, v) = fo::vis_qkv_rope(&qkv, &bias(&blk.attn.qkv)?, cos, sin, nh, hd)?;
+            let a = fo::kprof(|| "flash vision".into(), q.device(), || fo::attention::scaled_dot_product_attention_3d(&q, &k, &v))?.contiguous()?.reshape((n, nh * hd))?;
+            let a = gemm(&a, &blk.attn.proj)?;
+            let (w, b) = ln(&blk.norm2)?;
+            let x = fo::vis_add_ln(&res, Some((&a, &bias(&blk.attn.proj)?)), &w, &b, 1e-6)?;
+            let m = gemm(&x, &blk.mlp.fc1)?;
+            fo::vis_bias_gelu(&m, &bias(&blk.mlp.fc1)?, vision_gelu_hf())?;
+            pending = Some((gemm(&m, &blk.mlp.fc2)?, bias(&blk.mlp.fc2)?));
+        }
+        let mg = &self.merger;
+        let (w, b) = ln(&mg.norm)?;
+        let x = fo::vis_add_ln(&res, pending.as_ref().map(|(a, b)| (a, b)), &w, &b, 1e-6)?;
+        let x = gemm(&x.reshape(((), mg.merged_dim))?, &mg.fc1)?;
+        fo::vis_bias_gelu(&x, &bias(&mg.fc1)?, !vision_gelu_hf())?;
+        mg.fc2.forward(&x)
+    }
+
     /// Bilinear interpolation of the learned position table for variable resolution.
     /// Matches HF `Qwen3VLVisionModel.fast_pos_embed_interpolate`.
     fn fast_pos_embed_interpolate(&self, grid_thw: &Tensor) -> candle_core::Result<Tensor> {
         let grid_thw_vec = grid_thw.to_vec2::<u32>()?;
-        let device = grid_thw.device();
+        let device = self.pos_embed.embeddings().device(); // grid_thw may live on the CPU
         let n = self.num_grid_per_side;
         let merge = self.spatial_merge_size;
         let pos_table = self.pos_embed.embeddings();
@@ -786,6 +881,12 @@ fn gdn_prof_on() -> bool {
 fn gdn_bf16_on() -> bool {
     std::env::var("CRANE_GDN_BF16").map(|v| v != "0").unwrap_or(true)
 }
+/// Single-launch exact GDN kernel (default on). `CRANE_GDN_KERNEL=0` disables it.
+#[cfg(feature = "cuda")]
+fn gdn_kernel_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRANE_GDN_KERNEL").map(|v| v != "0").unwrap_or(true))
+}
 /// Whether the MLP projections run in FP8 W8A8 (cuBLASLt). Off by default —
 /// opt in with `CRANE_FP8=1`. Weights are quantized once at load.
 #[cfg(feature = "cuda")]
@@ -964,6 +1065,28 @@ impl GatedDeltaNet {
                 self.in_proj_a.forward(xs)?,
             ))
         })?;
+
+        // Fast path: conv+silu+l2norm+gates and the exact recurrence in two launches
+        // (CRANE_GDN_KERNEL=0 falls back to the chunked candle path).
+        #[cfg(feature = "cuda")]
+        if qkv.device().is_cuda()
+            && qkv.dtype() == DType::BF16
+            && self.head_k_dim == 128
+            && self.head_v_dim == 128
+            && self.conv_ks == 4
+            && gdn_kernel_on()
+        {
+            let core = gdn_time(xs.device(), "scan", || {
+                crate::fused_ops::gdn_delta_rule(
+                    &qkv, &self.conv1d_w, &b_proj, &a_proj, &self.a_log, &self.dt_bias,
+                    self.num_k_heads, self.num_v_heads,
+                )
+            })?;
+            let z = z.reshape((b * t * self.num_v_heads, self.head_v_dim))?;
+            let normed = gdn_time(xs.device(), "gated_norm", || self.norm.forward(&core, &z))?;
+            let normed = normed.reshape((b, t, self.value_dim))?;
+            return gdn_time(xs.device(), "out_proj", || self.out_proj.forward(&normed));
+        }
 
         // 2. Causal short conv + SiLU.
         let qkv = gdn_time(xs.device(), "conv1d", || self.apply_conv1d(&qkv))?;
@@ -1341,6 +1464,7 @@ struct TextAttention {
     head_dim: usize,
     rope_dim: usize,
     attn_output_gate: bool,
+    is_causal: bool,
 }
 
 impl TextAttention {
@@ -1367,6 +1491,7 @@ impl TextAttention {
             head_dim: hd,
             rope_dim: cfg.rope_dim(),
             attn_output_gate: gate,
+            is_causal: cfg.is_causal,
         })
     }
 
@@ -1438,7 +1563,7 @@ impl TextAttention {
 
         // Causal SDPA in (B,S,H,D); flash-attn handles the mask / GQA when active.
         let attn_output =
-            crate::fused_ops::attention::scaled_dot_product_attention_bshd(&q, &k, &v, true)?;
+            crate::fused_ops::attention::scaled_dot_product_attention_bshd(&q, &k, &v, self.is_causal)?;
         let out = attn_output.reshape((b, seq_len, self.num_heads * self.head_dim))?;
 
         // Sigmoid output gate, then o_proj.
@@ -1636,6 +1761,9 @@ pub struct TextDecoder {
     embed_tokens: Embedding,
     layers: Vec<HybridDecoderLayer>,
     norm: RmsNorm,
+    /// Replaces `layers` (left empty) when active. `CRANE_FUSED_DECODER=0` disables it.
+    #[cfg(feature = "cuda")]
+    fast: Option<super::fast::FastDecoder>,
 }
 
 impl TextDecoder {
@@ -1646,7 +1774,21 @@ impl TextDecoder {
         let embed_tokens =
             candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
+        #[cfg(feature = "cuda")]
+        let fast = if cfg.fused
+            && super::fast::FastDecoder::supported(cfg, vb.device(), vb.dtype())
+            && std::env::var("CRANE_FUSED_DECODER").map(|v| v != "0").unwrap_or(true)
+        {
+            let fp8 = std::env::var("CRANE_FP8").map(|v| v == "1").unwrap_or(false);
+            Some(super::fast::FastDecoder::new(cfg, vb.clone(), fp8)?)
+        } else {
+            None
+        };
+        #[cfg(feature = "cuda")]
+        let n_layers = if fast.is_some() { 0 } else { cfg.num_hidden_layers };
+        #[cfg(not(feature = "cuda"))]
+        let n_layers = cfg.num_hidden_layers;
+        for i in 0..n_layers {
             layers.push(HybridDecoderLayer::new(
                 cfg,
                 i,
@@ -1658,6 +1800,8 @@ impl TextDecoder {
             embed_tokens,
             layers,
             norm,
+            #[cfg(feature = "cuda")]
+            fast,
         })
     }
 
@@ -1667,7 +1811,19 @@ impl TextDecoder {
     }
 
     pub fn num_layers(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(f) = &self.fast {
+            return f.num_layers();
+        }
         self.layers.len()
+    }
+
+    /// Whether the fused decoder is active (it takes f32 rotary tables).
+    pub fn is_fused(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.fast.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
     }
 
     /// Full hybrid prefill: all layers (GDN + gated-full dispatch by layer_types),
@@ -1687,6 +1843,16 @@ impl TextDecoder {
         sin: &Tensor,
         capture_hidden_neg_index: Option<i32>,
     ) -> candle_core::Result<(Tensor, Option<Tensor>)> {
+        #[cfg(feature = "cuda")]
+        if let Some(f) = &self.fast {
+            if capture_hidden_neg_index.is_some() {
+                candle_core::bail!("fused decoder: hidden state capture is not supported");
+            }
+            let (_, t, _) = input_embeds.dims3()?; // batch must be 1
+            let cs = |x: &Tensor| x.reshape((t, ()));
+            let h = f.forward(&input_embeds.squeeze(0)?, &cs(cos)?, &cs(sin)?)?;
+            return Ok((h.unsqueeze(0)?, None));
+        }
         let total_states = self.layers.len() as i32 + 1; // embeddings + N layer outputs
         // Python index into the hidden_states tuple (0 = embeddings, i+1 = after layer i).
         let capture_py = capture_hidden_neg_index.map(|neg| {

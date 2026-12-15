@@ -1155,3 +1155,278 @@ pub fn fused_chunk_recurrence(
     }
     Ok(out)
 }
+
+// =====================================================================
+// GDN prep + scan: the whole gated delta rule in two launches per layer
+// =====================================================================
+
+macro_rules! cuda_slice {
+    ($g:expr, $l:expr, $v:ident) => {
+        match &*$g {
+            candle_core::Storage::Cuda(cs) => match &cs.slice {
+                CudaStorageSlice::$v(s) => s.slice($l.start_offset()..),
+                _ => candle_core::bail!("gdn kernel: unexpected dtype"),
+            },
+            _ => candle_core::bail!("gdn kernel: CUDA only"),
+        }
+    };
+}
+
+/// Full gated delta rule from the raw projections, exact (non-chunked) and in F32.
+/// `qkv` (B,T,2*NK*128+NV*128), `bp`/`ap` (B,T,NV), all bf16 contiguous;
+/// `conv_w` (C,4), `a_log`/`dt` (NV) bf16. Returns core_out (B*T*NV, 128) f32.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_delta_rule(
+    qkv: &Tensor, conv_w: &Tensor, bp: &Tensor, ap: &Tensor, a_log: &Tensor, dt: &Tensor,
+    nk: usize, nv: usize,
+) -> Result<Tensor> {
+    const D: usize = 128;
+    let (qkv, bp, ap) = (qkv.contiguous()?, bp.contiguous()?, ap.contiguous()?);
+    let (b, t, c) = qkv.dims3()?;
+    if c != (2 * nk + nv) * D || conv_w.dims2()? != (c, 4) {
+        candle_core::bail!("gdn_delta_rule: unsupported geometry");
+    }
+    let d = qkv.device();
+    let dev = match d {
+        Device::Cuda(d) => d.clone(),
+        _ => candle_core::bail!("gdn_delta_rule: CUDA only"),
+    };
+    let bt = b * t;
+    // SAFETY: every element is written by the kernels before being read.
+    let (q, k, kq, v, beta, gexp, out) = unsafe {
+        (
+            Tensor::empty((bt * nk, D), DType::F32, d)?,
+            Tensor::empty((bt * nk, D), DType::F32, d)?,
+            Tensor::empty((bt, nk), DType::F32, d)?,
+            Tensor::empty((bt * nv, D), DType::BF16, d)?,
+            Tensor::empty((bt, nv), DType::F32, d)?,
+            Tensor::empty((bt, nv), DType::F32, d)?,
+            Tensor::empty((bt * nv, D), DType::F32, d)?,
+        )
+    };
+    {
+        let (g0, l0) = qkv.storage_and_layout();
+        let (g1, l1) = conv_w.storage_and_layout();
+        let (g2, l2) = bp.storage_and_layout();
+        let (g3, l3) = ap.storage_and_layout();
+        let (g4, l4) = a_log.storage_and_layout();
+        let (g5, l5) = dt.storage_and_layout();
+        let (g6, l6) = q.storage_and_layout();
+        let (g7, l7) = k.storage_and_layout();
+        let (g8, l8) = kq.storage_and_layout();
+        let (g9, l9) = v.storage_and_layout();
+        let (g10, l10) = beta.storage_and_layout();
+        let (g11, l11) = gexp.storage_and_layout();
+        let (g12, l12) = out.storage_and_layout();
+        let (s0, s1, s2, s3, s4, s5) = (
+            cuda_slice!(g0, l0, BF16), cuda_slice!(g1, l1, BF16), cuda_slice!(g2, l2, BF16),
+            cuda_slice!(g3, l3, BF16), cuda_slice!(g4, l4, BF16), cuda_slice!(g5, l5, BF16),
+        );
+        let (s6, s7, s8, s9, s10, s11, s12) = (
+            cuda_slice!(g6, l6, F32), cuda_slice!(g7, l7, F32), cuda_slice!(g8, l8, F32),
+            cuda_slice!(g9, l9, BF16), cuda_slice!(g10, l10, F32), cuda_slice!(g11, l11, F32),
+            cuda_slice!(g12, l12, F32),
+        );
+        let (ti, nki, nvi) = (t as i32, nk as i32, nv as i32);
+        let f = load_func!(&dev, "gdn_prep_bf16")?;
+        let mut bd = f.builder();
+        for s in [&s0, &s1, &s2, &s3, &s4, &s5] { bd.arg(s); }
+        for s in [&s6, &s7, &s8] { bd.arg(s); }
+        bd.arg(&s9); bd.arg(&s10); bd.arg(&s11);
+        bd.arg(&ti); bd.arg(&nki); bd.arg(&nvi);
+        let cfg = |g: usize| LaunchConfig { grid_dim: (g as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        unsafe { bd.launch(cfg(bt * nk)) }.w()?;
+
+        let f = load_func!(&dev, "gdn_scan_f32")?;
+        let mut bd = f.builder();
+        for s in [&s6, &s7, &s8] { bd.arg(s); }
+        bd.arg(&s9); bd.arg(&s10); bd.arg(&s11); bd.arg(&s12);
+        bd.arg(&ti); bd.arg(&nki); bd.arg(&nvi);
+        unsafe { bd.launch(cfg(b * nv * (D / 32))) }.w()?;
+    }
+    Ok(out)
+}
+
+// =====================================================================
+// Generic launcher + vision block kernels
+// =====================================================================
+
+thread_local! {
+    static KPROF: std::cell::RefCell<std::collections::BTreeMap<String, (f64, usize)>> = Default::default();
+}
+
+/// `CRANE_KPROF=1`: synchronous per-kernel timing (inflates every launch by the sync cost).
+pub fn kprof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CRANE_KPROF").map(|v| v == "1").unwrap_or(false))
+}
+
+/// Time `f` between device syncs under `name` when profiling is on.
+pub fn kprof<T>(name: impl FnOnce() -> String, dev: &Device, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !kprof_on() {
+        return f();
+    }
+    dev.synchronize()?;
+    let t = std::time::Instant::now();
+    let r = f()?;
+    dev.synchronize()?;
+    KPROF.with(|m| {
+        let mut m = m.borrow_mut();
+        let e = m.entry(name()).or_default();
+        e.0 += t.elapsed().as_secs_f64() * 1e3;
+        e.1 += 1;
+    });
+    Ok(r)
+}
+
+/// Print and reset the per-kernel totals.
+pub fn kprof_report() {
+    if !kprof_on() {
+        return;
+    }
+    KPROF.with(|m| {
+        for (k, (ms, n)) in std::mem::take(&mut *m.borrow_mut()) {
+            eprintln!("KPROF {k:<28} n={n:<4} {ms:7.2} ms  ({:.3} c/u)", ms / n as f64);
+        }
+    });
+}
+
+/// Launch `name` with tensor pointers first, then i32, f32 and i64 scalars.
+/// Tensors must be contiguous; output tensors are written in place, so callers
+/// must own them exclusively.
+pub(crate) fn launch_kernel(
+    name: &str, grid: usize, block: usize, tensors: &[&Tensor], ints: &[i32], floats: &[f32], longs: &[i64],
+) -> Result<()> {
+    kprof(|| name.to_string(), tensors[0].device(), || launch_kernel_inner(name, grid, block, tensors, ints, floats, longs))
+}
+
+fn launch_kernel_inner(
+    name: &str, grid: usize, block: usize, tensors: &[&Tensor], ints: &[i32], floats: &[f32], longs: &[i64],
+) -> Result<()> {
+    use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+    let dev = match tensors[0].device() {
+        Device::Cuda(d) => d.clone(),
+        _ => candle_core::bail!("{name}: CUDA only"),
+    };
+    let stream = dev.cuda_stream();
+    let mut ptrs: Vec<u64> = Vec::with_capacity(tensors.len());
+    for t in tensors {
+        if !t.is_contiguous() {
+            candle_core::bail!("{name}: tensors must be contiguous");
+        }
+        let (g, l) = t.storage_and_layout();
+        let off = (l.start_offset() * t.dtype().size_in_bytes()) as u64;
+        let base = match &*g {
+            candle_core::Storage::Cuda(cs) => match &cs.slice {
+                CudaStorageSlice::BF16(s) => s.device_ptr(&stream).0,
+                CudaStorageSlice::F32(s) => s.device_ptr(&stream).0,
+                CudaStorageSlice::U8(s) => s.device_ptr(&stream).0,
+                CudaStorageSlice::F8E4M3(s) => s.device_ptr(&stream).0,
+                _ => candle_core::bail!("{name}: unexpected dtype"),
+            },
+            _ => candle_core::bail!("{name}: CUDA only"),
+        };
+        ptrs.push(base + off);
+    }
+    let f = load_func!(&dev, name)?;
+    let mut b = f.builder();
+    for p in &ptrs { b.arg(p); }
+    for x in ints { b.arg(x); }
+    for x in floats { b.arg(x); }
+    for x in longs { b.arg(x); }
+    let cfg = LaunchConfig { grid_dim: (grid as u32, 1, 1), block_dim: (block as u32, 1, 1), shared_mem_bytes: 0 };
+    unsafe { b.launch(cfg) }.w()?;
+    Ok(())
+}
+
+fn elem_grid(n: usize) -> usize {
+    n.div_ceil(256).min(65_535)
+}
+
+/// `res += h + h_bias` (in place, f32) then `LN(res)` as bf16. `h=None` skips the add.
+pub fn vis_add_ln(res: &Tensor, h: Option<(&Tensor, &Tensor)>, w: &Tensor, b: &Tensor, eps: f32) -> Result<Tensor> {
+    let (n, d) = res.dims2()?;
+    let out = unsafe { Tensor::empty((n, d), DType::BF16, res.device())? };
+    let (hh, hb) = h.unwrap_or((w, w));
+    launch_kernel("vis_add_ln", n, 256, &[res, hh, hb, w, b, &out], &[d as i32, h.is_some() as i32], &[eps], &[])?;
+    Ok(out)
+}
+
+/// Split `qkv` (N,3*H*D), add bias, rotate q/k in f32. Returns three (N,H,D) bf16 tensors.
+pub fn vis_qkv_rope(qkv: &Tensor, bias: &Tensor, cos: &Tensor, sin: &Tensor, h: usize, d: usize) -> Result<(Tensor, Tensor, Tensor)> {
+    let n = qkv.dim(0)?;
+    let e = || unsafe { Tensor::empty((n, h, d), DType::BF16, qkv.device()) };
+    let (q, k, v) = (e()?, e()?, e()?);
+    launch_kernel("vis_qkv_rope", n, 256, &[qkv, bias, cos, sin, &q, &k, &v], &[h as i32, d as i32], &[], &[])?;
+    Ok((q, k, v))
+}
+
+/// In-place `x = gelu(x + bias)`.
+pub fn vis_bias_gelu(x: &Tensor, bias: &Tensor, tanh_approx: bool) -> Result<()> {
+    let n = x.elem_count();
+    launch_kernel("vis_bias_gelu", elem_grid(n), 256, &[x, bias], &[x.dim(1)? as i32, tanh_approx as i32], &[], &[n as i64])
+}
+
+/// `h + bias + pos` as the f32 residual stream.
+pub fn vis_embed_add(h: &Tensor, bias: &Tensor, pos: &Tensor) -> Result<Tensor> {
+    let n = h.elem_count();
+    let res = unsafe { Tensor::empty(h.shape(), DType::F32, h.device())? };
+    launch_kernel("vis_embed_add", elem_grid(n), 256, &[h, bias, pos, &res], &[h.dim(1)? as i32], &[], &[n as i64])?;
+    Ok(res)
+}
+
+/// u8 (H,W,3) page on the GPU -> normalized bf16 patches. `mean`/`std`: 3 f32 values.
+pub fn vis_patchify(img: &Tensor, mean: &Tensor, std: &Tensor, patch: usize, merge: usize, temporal: usize) -> Result<Tensor> {
+    let (h, w, _) = img.dims3()?;
+    let (gh, gw) = (h / patch, w / patch);
+    let out = unsafe { Tensor::empty((gh * gw, 3 * temporal * patch * patch), DType::BF16, img.device())? };
+    launch_kernel("vis_patchify", gh * gw, 256, &[img, mean, std, &out],
+        &[gh as i32, gw as i32, patch as i32, merge as i32, temporal as i32], &[], &[])?;
+    Ok(out)
+}
+
+/// Pinned staging ring for host->GPU uploads that do not wait for queued GPU work.
+/// (Pageable uploads of this size block until the stream drains, idling the GPU.)
+#[derive(Default)]
+pub struct Uploader {
+    slots: Vec<(candle_core::cuda_backend::cudarc::driver::PinnedHostSlice<u8>, candle_core::cuda_backend::cudarc::driver::CudaEvent)>,
+    next: usize,
+}
+
+impl Uploader {
+    const SLOTS: usize = 3;
+
+    pub fn upload_u8(&mut self, src: &[u8], shape: (usize, usize, usize), device: &Device) -> Result<Tensor> {
+        use candle_core::cuda_backend::cudarc::driver::result;
+        let dev = device.as_cuda_device()?;
+        if src.len() != shape.0 * shape.1 * shape.2 {
+            candle_core::bail!("upload_u8: {} bytes for shape {shape:?}", src.len());
+        }
+        let stream = dev.cuda_stream();
+        let i = self.next % Self::SLOTS;
+        self.next = self.next.wrapping_add(1);
+        if let Some((_, ev)) = self.slots.get(i) {
+            ev.synchronize().w()?; // the previous copy out of this slot must be done
+        }
+        let fits = self.slots.get(i).is_some_and(|(b, _)| b.len() >= src.len());
+        if !fits {
+            let buf = unsafe { stream.context().alloc_pinned::<u8>(src.len().next_power_of_two()) }.w()?;
+            let ev = stream.record_event(None).w()?;
+            if i < self.slots.len() { self.slots[i] = (buf, ev); } else { self.slots.push((buf, ev)); }
+        }
+        let (buf, ev) = &mut self.slots[i];
+        let out = unsafe { Tensor::empty(shape, DType::U8, device)? };
+        {
+            let (g, _) = out.storage_and_layout();
+            let candle_core::Storage::Cuda(cs) = &*g else { candle_core::bail!("upload_u8: CUDA only") };
+            let CudaStorageSlice::U8(dst) = &cs.slice else { candle_core::bail!("upload_u8: dtype") };
+            use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+            let host = buf.as_mut_slice().w()?;
+            host[..src.len()].copy_from_slice(src);
+            // SAFETY: `out` is freshly allocated and the slot outlives the copy (event below).
+            unsafe { result::memcpy_htod_async(dst.device_ptr(&stream).0, &host[..src.len()], stream.cu_stream()) }.w()?;
+        }
+        *ev = stream.record_event(None).w()?;
+        Ok(out)
+    }
+}

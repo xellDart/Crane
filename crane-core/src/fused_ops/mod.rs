@@ -20,6 +20,8 @@ mod cuda_impl;
 pub use cuda_impl::*;
 
 pub mod fp8;
+#[cfg(feature = "cuda")]
+pub mod lt;
 
 // ── Non-CUDA fallbacks ──────────────────────────────────────────────
 

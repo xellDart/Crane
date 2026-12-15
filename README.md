@@ -102,6 +102,24 @@ The 24 linear-attention layers were the bottleneck; a naive recurrent scan ran ~
 - **`CRANE_FP8=1`** runs the MLP `gate_up` / `down` projections in FP8 E4M3 via cuBLASLt (custom op through cudarc's raw API — candle has the dtype but no FP8 matmul). Weights quantized once at load (bf16 copies dropped); activations dynamically per-token quantized on-device.
 - **~2× on the isolated MLP GEMMs**, ~9% real end-to-end encode speedup. Off by default: E4M3's 3-bit mantissa caps embedding parity at cos ~0.991 (not fixable with finer scaling), a small quality cost on a quality-first retriever. Tunables: `CRANE_FP8_WS` (workspace MB), `CRANE_FP8_FASTACC=0` (full-precision accumulation).
 
+## Fused hybrid path (ColQwen3.5 family: Vultron, EVIE)
+
+On by default on CUDA + bf16 + flash-attn: f32 residual stream, one auto-tuned cuBLASLt GEMM per
+projection group, one glue kernel between GEMMs, and an exact GDN scan (4 tokens per step, one launch
+per layer). EVIE checkpoints (`mrl_prefix`) run their full-attention layers bidirectionally. Argus
+shares the vision kernels and a single-launch GDN scan.
+
+RTX 4090 (500 W), 40 pages, ~1438 tokens/page:
+
+| Model | bf16 | `CRANE_FP8=1` |
+|---|---|---|
+| EVIE-4.5B | 97 ms/page | 74 ms/page |
+| Vultron-8B | 159 ms/page | 116 ms/page |
+
+On this path `CRANE_FP8=1` covers every decoder GEMM (vision stays bf16: FP8 there drops the mean
+embedding cosine to ~0.92). Retrieval recall was unchanged within noise on 234 real fields.
+Embeddings differ slightly from the previous path, so check an existing index before mixing them.
+
 ## Environment flags
 
 Runtime knobs read by the library (all optional; defaults in **bold**):
@@ -112,7 +130,14 @@ Runtime knobs read by the library (all optional; defaults in **bold**):
 | `CRANE_GDN_BF16` | bf16 scan matmuls for the hybrid models (**on**; `=0` forces exact F32). |
 | `CRANE_GDN_RECURRENT=1` | sequential recurrent scan instead of chunked (parity A/B). |
 | `CRANE_GDN_FUSED_SCAN=1` | single-launch fused recurrence kernel (F32-only, reference; slower at this shape). |
-| `CRANE_FP8=1` | FP8 W8A8 MLP (**off**). |
+| `CRANE_FP8=1` | FP8 W8A8: all decoder GEMMs on the fused path, MLP only elsewhere (**off**). |
+| `CRANE_FUSED_DECODER=0` | use the previous decoder (ColQwen3.5 family). |
+| `CRANE_VISION_KERNEL=0` | use the previous vision path. |
+| `CRANE_VISION_GELU_HF=0` | restore the previous vision GELU variants. |
+| `CRANE_GDN_KERNEL=0` | previous GDN scan when the fused decoder is off (and in Argus). |
+| `CRANE_LT_TUNE=0` | keep cuBLASLt's default algorithm instead of timing candidates on first use. |
+| `CRANE_LT_WS_MB=<MB>` | tuned-GEMM workspace per encoding thread (**64**). |
+| `CRANE_KPROF=1` | per-kernel timing (synchronous; with `CRANE_PROFILE=1`). |
 | `CRANE_FP8_WS=<MB>` | cuBLASLt FP8 workspace (**32**). |
 | `CRANE_FP8_FASTACC=0` | disable FP8 fast accumulation (**on**). |
 | `CRANE_VISUAL_TOKENS=<n>` | max visual tokens for the hybrid models (**1792**, the author's recommendation). |

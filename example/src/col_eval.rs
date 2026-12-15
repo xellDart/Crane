@@ -28,6 +28,9 @@ fn main() -> Result<()> {
 
     println!("Loading model from {} ...", model_path);
     let mut model = ColEmbedder::from_local(model_path, false, true)?;
+    if let Some(d) = std::env::var("CRANE_DIMS").ok().and_then(|v| v.parse().ok()) {
+        model.set_dims(d);
+    }
     let kind = model.model_kind().to_string();
     println!("model_kind = {}", kind);
 
