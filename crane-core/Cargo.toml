@@ -17,6 +17,7 @@ candle-flash-attn = { version = "0.11", optional = true }
 intel-mkl-src = { version = "0.8.1", optional = true }
 image = "0.25.9"
 half = "2"
+libc = "0.2"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 candle-core = { version = "0.11", features = ["metal"] }
@@ -46,6 +47,9 @@ mkl = [
     "candle-transformers/mkl",
 ]
 accelerate = ["candle-core/accelerate"]
+# Decode JPEG pages with the system libjpeg(-turbo) (same pixels as Pillow). Needs its headers.
+libjpeg = ["dep:cc"]
 
 [build-dependencies]
 bindgen_cuda = { version = "0.1.6", optional = true }
+cc = { version = "1", optional = true }

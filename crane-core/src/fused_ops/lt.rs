@@ -4,6 +4,11 @@
 //! our shapes (measured on a 4090), so the first call per (dtype, out, in, row bucket)
 //! times the heuristic candidates on the live buffers and keeps the fastest. Other row
 //! counts in the bucket reuse that algorithm. `CRANE_LT_TUNE=0` keeps cuBLAS' choice.
+//!
+//! Different algorithms round differently, so the choice must not flip between runs:
+//! among candidates within 2 % of the fastest, the first in cuBLAS' own order wins, and
+//! with `CRANE_LT_CACHE=<file>` the choices are saved and reused (same vectors on every
+//! run with that GPU and cuBLAS version, and no tuning pause at start).
 
 use candle_core::cuda_backend::cudarc::cublaslt::{result, sys};
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, DevicePtr};
@@ -39,7 +44,8 @@ impl LtWeight {
     }
 }
 
-type Key = (bool, usize, usize, usize);
+/// (fp8, rows, out, in, epilogue: 0 none, 1 bias, 2 bias + GELU)
+type Key = (bool, usize, usize, usize, u8);
 
 struct Plan {
     desc: sys::cublasLtMatmulDesc_t,
@@ -55,6 +61,44 @@ struct Ctx {
     ws_bytes: usize,
     plans: HashMap<Key, Plan>,
     tuned: HashMap<Key, sys::cublasLtMatmulAlgo_t>,
+}
+
+/// Saved tuner choices (`CRANE_LT_CACHE`): bucket key -> the algorithm descriptor, which
+/// cuBLAS documents as plain data that can be stored and reused with the same library version.
+type Saved = (String, std::sync::Mutex<HashMap<Key, [u64; 8]>>);
+
+fn cache() -> Option<&'static Saved> {
+    static C: std::sync::OnceLock<Option<Saved>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let path = std::env::var("CRANE_LT_CACHE").ok().filter(|p| !p.is_empty())?;
+        let mut m = HashMap::new();
+        for l in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+            let f: Vec<u64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if f.len() == 13 {
+                let mut d = [0u64; 8];
+                d.copy_from_slice(&f[5..]);
+                m.insert((f[0] != 0, f[1] as usize, f[2] as usize, f[3] as usize, f[4] as u8), d);
+            }
+        }
+        Some((path, std::sync::Mutex::new(m)))
+    })
+    .as_ref()
+}
+
+fn cache_get(k: &Key) -> Option<sys::cublasLtMatmulAlgo_t> {
+    cache()?.1.lock().unwrap().get(k).map(|d| sys::cublasLtMatmulAlgo_t { data: *d })
+}
+
+fn cache_put(k: &Key, a: &sys::cublasLtMatmulAlgo_t) {
+    use std::io::Write;
+    let Some((path, m)) = cache() else { return };
+    if m.lock().unwrap().insert(*k, a.data) != Some(a.data) {
+        // One short line per choice, appended: a failed write only costs a re-tune next time.
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let d: Vec<String> = a.data.iter().map(|x| x.to_string()).collect();
+            let _ = writeln!(f, "{} {} {} {} {} {}", k.0 as u8, k.1, k.2, k.3, k.4, d.join(" "));
+        }
+    }
 }
 
 thread_local! {
@@ -80,10 +124,19 @@ fn ptr(t: &Tensor, stream: &std::sync::Arc<candle_core::cuda_backend::cudarc::dr
 
 /// `x[t,in] @ w[out,in]^T -> [t,out]` bf16. For FP8 the result is unscaled and `t % 16 == 0`.
 pub fn lt_linear(x: &Tensor, w: &LtWeight) -> Result<Tensor> {
-    super::kprof(|| format!("gemm {:?}", w.w.dims()), x.device(), || lt_linear_inner(x, w))
+    super::kprof(|| format!("gemm {:?}", w.w.dims()), x.device(), || lt_linear_inner(x, w, None))
 }
 
-fn lt_linear_inner(x: &Tensor, w: &LtWeight) -> Result<Tensor> {
+/// bf16 `x @ w^T + bias`, optionally followed by cuBLASLt's GELU, inside the GEMM (epilogue).
+/// `bias`: `[out]` bf16.
+pub fn lt_linear_bias(x: &Tensor, w: &LtWeight, bias: &Tensor, gelu: bool) -> Result<Tensor> {
+    if w.scale.is_some() || bias.dtype() != DType::BF16 || bias.elem_count() != w.w.dim(0)? {
+        candle_core::bail!("lt_linear_bias: bf16 weight and [out] bf16 bias expected");
+    }
+    super::kprof(|| format!("gemm+bias {:?}", w.w.dims()), x.device(), || lt_linear_inner(x, w, Some((bias, gelu))))
+}
+
+fn lt_linear_inner(x: &Tensor, w: &LtWeight, ep: Option<(&Tensor, bool)>) -> Result<Tensor> {
     let (t, inp) = x.dims2()?;
     let (out, w_in) = w.w.dims2()?;
     let fp8 = w.scale.is_some();
@@ -98,6 +151,8 @@ fn lt_linear_inner(x: &Tensor, w: &LtWeight) -> Result<Tensor> {
     // SAFETY: fully written by the GEMM (beta = 0).
     let y = unsafe { Tensor::empty((t, out), DType::BF16, x.device())? };
     let (px, pw, py) = (ptr(x, &stream)?, ptr(&w.w, &stream)?, ptr(&y, &stream)?);
+    let pb = match ep { Some((b, _)) => Some(ptr(b, &stream)?), None => None };
+    let epk: u8 = match ep { None => 0, Some((_, false)) => 1, Some((_, true)) => 2 };
     CTX.with(|c| -> Result<()> {
         let mut c = c.borrow_mut();
         if c.is_none() {
@@ -116,35 +171,55 @@ fn lt_linear_inner(x: &Tensor, w: &LtWeight) -> Result<Tensor> {
         let cus = stream.cu_stream();
         let exec = |p: &Plan, algo: &sys::cublasLtMatmulAlgo_t| unsafe {
             let (al, be) = (1f32, 0f32);
+            if let Some(pb) = pb {
+                // The bias lives in the descriptor: point it at this layer's vector.
+                result::set_matmul_desc_attribute(
+                    p.desc, sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    &pb as *const u64 as *const c_void, 8,
+                )?;
+            }
             result::matmul(
                 handle, p.desc, &al as *const f32 as *const c_void, &be as *const f32 as *const c_void,
                 pw as *const c_void, p.a, px as *const c_void, p.b, py as *const c_void, p.d, py as *mut c_void, p.d,
                 algo, pws as *mut c_void, ws_bytes, cus as *mut _,
             )
         };
-        let key = (fp8, t, out, inp);
+        let key = (fp8, t, out, inp, epk);
         if !c.plans.contains_key(&key) {
-            let bucket = (fp8, t.div_ceil(ROW_BUCKET), out, inp);
-            let (mut plan, cands) = unsafe { make_plan(handle, ws_bytes, fp8, t, out, inp)? };
+            let bucket = (fp8, t.div_ceil(ROW_BUCKET), out, inp, epk);
+            let (mut plan, cands) = unsafe { make_plan(handle, ws_bytes, fp8, t, out, inp, epk)? };
             let reuse = c.tuned.get(&bucket).copied().filter(|a| exec(&plan, a).is_ok());
             plan.algo = match reuse {
                 Some(a) => a,
                 None => {
                     let tune = std::env::var("CRANE_LT_TUNE").map(|v| v != "0").unwrap_or(true);
-                    let mut best = (f64::MAX, cands[0]);
-                    for a in cands.iter().take(if tune { MAX_CANDIDATES } else { 0 }) {
-                        if exec(&plan, a).is_err() { continue; }
-                        stream.synchronize().map_err(e)?;
-                        for _ in 0..2 {
-                            let s = std::time::Instant::now();
-                            for _ in 0..3 { exec(&plan, a).map_err(e)?; }
-                            stream.synchronize().map_err(e)?;
-                            let d = s.elapsed().as_secs_f64();
-                            if d < best.0 { best = (d, *a); }
+                    let cached = cache_get(&bucket).filter(|a| exec(&plan, a).is_ok());
+                    let pick = match cached {
+                        Some(a) => a,
+                        None => {
+                            // Fastest time of each candidate that runs.
+                            let mut times: Vec<(usize, f64)> = Vec::new();
+                            for (i, a) in cands.iter().enumerate().take(if tune { MAX_CANDIDATES } else { 0 }) {
+                                if exec(&plan, a).is_err() { continue; }
+                                stream.synchronize().map_err(e)?;
+                                let mut t = f64::MAX;
+                                for _ in 0..3 {
+                                    let s = std::time::Instant::now();
+                                    for _ in 0..3 { exec(&plan, a).map_err(e)?; }
+                                    stream.synchronize().map_err(e)?;
+                                    t = t.min(s.elapsed().as_secs_f64());
+                                }
+                                times.push((i, t));
+                            }
+                            let best = times.iter().map(|x| x.1).fold(f64::MAX, f64::min);
+                            // Near-ties go to the earliest candidate, so the choice is stable.
+                            let i = times.iter().find(|x| x.1 <= best * 1.02).map(|x| x.0).unwrap_or(0);
+                            if tune { cache_put(&bucket, &cands[i]); }
+                            cands[i]
                         }
-                    }
-                    c.tuned.insert(bucket, best.1);
-                    best.1
+                    };
+                    c.tuned.insert(bucket, pick);
+                    pick
                 }
             };
             c.plans.insert(key, plan);
@@ -156,7 +231,7 @@ fn lt_linear_inner(x: &Tensor, w: &LtWeight) -> Result<Tensor> {
 }
 
 unsafe fn make_plan(
-    h: sys::cublasLtHandle_t, ws: usize, fp8: bool, t: usize, out: usize, inp: usize,
+    h: sys::cublasLtHandle_t, ws: usize, fp8: bool, t: usize, out: usize, inp: usize, ep: u8,
 ) -> Result<(Plan, Vec<sys::cublasLtMatmulAlgo_t>)> {
     use sys::cublasLtMatmulDescAttributes_t as A;
     let (dt, bf) = (
@@ -171,6 +246,12 @@ unsafe fn make_plan(
     let (ta, tb) = (1i32, 0i32);
     set(A::CUBLASLT_MATMUL_DESC_TRANSA, &ta as *const i32 as *const c_void, 4)?;
     set(A::CUBLASLT_MATMUL_DESC_TRANSB, &tb as *const i32 as *const c_void, 4)?;
+    if ep != 0 {
+        let kind = if ep == 2 { sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_GELU_BIAS } else { sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS } as u32;
+        set(A::CUBLASLT_MATMUL_DESC_EPILOGUE, &kind as *const u32 as *const c_void, 4)?;
+        let bt = sys::cudaDataType_t::CUDA_R_16BF as u32;
+        set(A::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt as *const u32 as *const c_void, 4)?;
+    }
     if fp8 {
         let fast: i8 = std::env::var("CRANE_FP8_FASTACC").map(|v| v != "0").unwrap_or(true) as i8;
         set(A::CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast as *const i8 as *const c_void, 1)?;

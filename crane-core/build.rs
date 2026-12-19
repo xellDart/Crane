@@ -1,6 +1,13 @@
 fn main() {
     println!("cargo::rerun-if-changed=kernels/");
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=csrc/");
+
+    #[cfg(feature = "libjpeg")]
+    {
+        cc::Build::new().file("csrc/jpeg_shim.c").opt_level(2).compile("crane_jpeg_shim");
+        println!("cargo::rustc-link-lib=jpeg");
+    }
 
     // Only compile CUDA kernels when the cuda feature is enabled.
     #[cfg(feature = "cuda")]

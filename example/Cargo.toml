@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+half = "2"
+rayon = "1.10"
 crane-core = { path = "../crane-core" }
 candle-core = "0.11"
 anyhow = "1.0.100"
@@ -34,6 +36,7 @@ path = "src/col_eval.rs"
 default = []
 cuda = ["crane-core/cuda"]
 flash-attn = ["cuda", "crane-core/flash-attn"]
+libjpeg = ["crane-core/libjpeg"]
 
 [[bin]]
 name = "gdn_parity"
@@ -46,3 +49,25 @@ path = "src/fp8_test.rs"
 [[bin]]
 name = "page_bench"
 path = "src/page_bench.rs"
+
+[[bin]]
+name = "embed_dump"
+path = "src/embed_dump.rs"
+
+[[bin]]
+name = "student_dump"
+path = "src/student_dump.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "reader_dump"
+path = "src/reader_dump.rs"
+
+[[bin]]
+name = "search_bench"
+path = "src/search_bench.rs"
+
+[[bin]]
+name = "jpeg_check"
+path = "src/jpeg_check.rs"
+required-features = ["libjpeg"]

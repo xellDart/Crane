@@ -1,4 +1,9 @@
 pub mod image_utils;
+pub mod bufpool;
+pub mod jpeg;
+pub mod maxsim;
+pub mod resample;
+pub mod spin_pool;
 
 use anyhow::Result;
 use candle_core::{
