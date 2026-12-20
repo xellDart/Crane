@@ -4,6 +4,8 @@ pub mod colqwen3_5;
 pub mod colqwen3_emb;
 #[cfg(feature = "cuda")]
 pub mod page_student;
+#[cfg(feature = "cuda")]
+pub mod page_student_emb;
 pub mod query_reader;
 #[cfg(target_arch = "x86_64")]
 pub mod query_reader_fast;

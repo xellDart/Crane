@@ -59,18 +59,17 @@ pub struct PageStudent {
     uploader: Mutex<fo::Uploader>,
 }
 
-/// JPEG files go through `utils::jpeg`, which reproduces libjpeg-turbo (and so Pillow) bit for
+/// JPEG data goes through `utils::jpeg`, which reproduces libjpeg-turbo (and so Pillow) bit for
 /// bit. `None`: not a JPEG, or a stream that decoder leaves to the generic one.
-fn decode_jpeg(path: &str) -> Result<Option<(Vec<u8>, usize, usize)>> {
-    let bytes = std::fs::read(path)?;
+fn decode_jpeg(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
     if bytes.len() < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return Ok(None);
+        return None;
     }
     let mut rgb = crate::utils::bufpool::take(0);
-    match crate::utils::jpeg::decode_rgb_into(&bytes, &mut rgb) {
-        Ok(Some((w, h))) => Ok(Some((rgb, h, w))),
+    match crate::utils::jpeg::decode_rgb_into(bytes, &mut rgb) {
+        Ok(Some((w, h))) => Some((rgb, h, w)),
         // Unsupported or damaged: let the generic decoder decide.
-        Ok(None) | Err(_) => Ok(None),
+        Ok(None) | Err(_) => None,
     }
 }
 
@@ -138,10 +137,15 @@ impl PageStudent {
 
     /// Decode and resize one image file (CPU).
     pub fn prepare(&self, path: &str) -> Result<Page> {
-        let (raw, ih, iw) = match decode_jpeg(path)? {
+        self.prepare_bytes(&std::fs::read(path)?).map_err(|e| candle_core::Error::Msg(format!("{path}: {e}")))
+    }
+
+    /// Decode and resize one encoded image (CPU).
+    pub fn prepare_bytes(&self, bytes: &[u8]) -> Result<Page> {
+        let (raw, ih, iw) = match decode_jpeg(bytes) {
             Some(x) => x,
             None => {
-                let img = image::open(path).map_err(|e| candle_core::Error::Msg(format!("{path}: {e}")))?.to_rgb8();
+                let img = image::load_from_memory(bytes).map_err(|e| candle_core::Error::Msg(format!("cannot decode image: {e}")))?.to_rgb8();
                 let (ih, iw) = (img.height() as usize, img.width() as usize);
                 (img.into_raw(), ih, iw)
             }
@@ -277,5 +281,10 @@ impl PageStudent {
 
     pub fn device(&self) -> &Device {
         &self.dev
+    }
+
+    /// Width of the output vectors.
+    pub fn out_dims(&self) -> usize {
+        self.out.1.elem_count()
     }
 }

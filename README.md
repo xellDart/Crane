@@ -1,7 +1,7 @@
-# Crane — ColQwen multi-vector embeddings (Rust)
+# Crane — multi-vector document-retrieval embeddings (Rust)
 
 A trimmed fork of [Crane](https://github.com/lucasjinreal/Crane) reduced to a single job:
-**fast ColQwen document-retrieval embeddings in Rust**. It is the in-process inference
+**fast late-interaction document-retrieval embeddings in Rust**. It is the in-process inference
 backend for [nebuia-embs](https://github.com/xellDart/nebuia-embs) — a `crane-core`
 **library crate**, not a server.
 
@@ -9,18 +9,20 @@ The general-purpose inference engine (chat, TTS, OCR, multi-model serving, OpenA
 API, `crane-ctl` daemon) has been **removed**. What remains is the forward-only retrieval
 path: a Qwen3-VL / Qwen3.5-VL vision+text backbone that turns document page images and
 text queries into late-interaction (ColBERT/ColPali-style) multi-vector embeddings, plus
-a MaxSim scorer.
+a MaxSim scorer. Next to the ColQwen family there is a much smaller pair, the **page student**
+(a distilled page encoder with its own query reader), served through the same interface.
 
 ## Supported models
 
-All three are ColQwen-family multi-vector retrievers; `ColEmbedder::from_local` picks the
-right one from `config.json`'s `model_type`. They share the MaxSim scoring path.
+`ColEmbedder::from_local` picks the model from `config.json`'s `model_type`. All of them are
+multi-vector retrievers and share the MaxSim scoring path.
 
 | Model | `model_type` | Backbone | Head | Notes |
 |-------|-------------|----------|------|-------|
 | **ops** — ColQwen3-4B | `ops_colqwen3` | Qwen3-VL (all full-attention) | `custom_text_proj` → L2 | the original path; 98% GEMM-bound; fastest |
 | **Vultron** — ColQwen3.5-8B | `qwen3_5` | Qwen3.5-VL **hybrid** (24 GatedDeltaNet + 8 full-attn) | `custom_text_proj` → 320-d → L2 | ColPali-style; #1 in-domain on our legal docs |
 | **Argus** — ColQwen3.5-9B | `argus_colqwen35` | Qwen3.5-VL **hybrid** (shared with Vultron) | MoE retrieval head | same backbone + Mixture-of-Experts head |
+| **Page student** | `page_student` | ViT (27 blocks, 1152-d) + 2×2 merge + 3 mixer blocks; ModernBERT query reader | linear → 128-d → L2 | CUDA builds only; ~50 ms/page; see [Page student](#page-student) |
 
 The two Qwen3.5-VL models add a **Gated Delta Net** (linear-attention) hybrid backbone;
 ops has none (pure full-attention), so the GDN-specific optimizations below apply only to
@@ -33,7 +35,7 @@ Cargo workspace of two crates: `crane-core` (library) + `example` (binaries). De
 CPU / F32.
 
 ```bash
-git clone -b feat/colqwen3-embeddings https://github.com/xellDart/Crane.git && cd Crane
+git clone https://github.com/xellDart/Crane.git && cd Crane   # single branch: main
 
 # Auto-detect CUDA + GPU compute capability, enabling flash-attn on Ampere+ (SM_80+)
 bash build.sh            # flags: --cpu, --no-flash, --no-clean
@@ -52,6 +54,10 @@ cargo build --release                          # CPU / F32
 
 BF16 is used only on CUDA (`bf16 && cuda`); CPU builds run F32.
 
+The repository does not track `Cargo.lock`, so `crane-core/Cargo.toml` pins the crates whose
+newer releases change results or do not build (candle, candle-kernels, cudarc, zune-jpeg); the
+reasons are next to each pin. A crate that depends on `crane-core` by path inherits them.
+
 ## Library usage
 
 Use the unified `ColEmbedder` — it dispatches to the right model by `config.json`:
@@ -59,7 +65,7 @@ Use the unified `ColEmbedder` — it dispatches to the right model by `config.js
 ```rust
 use crane_core::models::col_embedder::ColEmbedder;
 
-// Loads ops / Vultron / Argus depending on the checkpoint's model_type.
+// Loads ops / Vultron / Argus / page student depending on the checkpoint's model_type.
 let mut model = ColEmbedder::from_local("./vultron-colqwen35-8b", /*cpu=*/false, /*bf16=*/true)?;
 
 let pages = model.encode_images(&["p1.jpg", "p2.jpg"])?;   // (num_tokens, dims) per page
@@ -74,7 +80,10 @@ cached on-GPU passage tensor, and `encode_images_from_bytes` for disk-free encod
 
 **Example binaries** (`example/`): `embedding_simple`, `embedding_oracle_test`,
 `argus_oracle_test`, `argus_eval`, `col_eval` (generic eval over any model → results
-JSON), `gdn_parity` (recurrent-vs-chunked scan parity), `fp8_test`.
+JSON), `gdn_parity` (recurrent-vs-chunked scan parity), `fp8_test`, `embed_dump` (pages or
+queries of any model → binary dump). For the page student: `student_dump` (pages),
+`reader_dump` (queries; `cpu`, `cuda` or `fast`), `search_bench` (CPU MaxSim) and
+`jpeg_check` (own JPEG decoder against the system libjpeg; needs `--features libjpeg`).
 
 ## Optimizations
 
@@ -120,6 +129,58 @@ On this path `CRANE_FP8=1` covers every decoder GEMM (vision stays bf16: FP8 the
 embedding cosine to ~0.92). Retrieval recall was unchanged within noise on 234 real fields.
 Embeddings differ slightly from the previous path, so check an existing index before mixing them.
 
+## Page student
+
+A small pair for the same job as the ColQwen models: a page encoder distilled from a large
+ColQwen-family teacher, and a text encoder for the queries. Weights are not part of this
+repository.
+
+```
+<model>/config.json         "model_type": "page_student" + the page model's settings
+<model>/model.safetensors   page encoder (f32; cast to bf16 at load)
+<model>/reader/             query reader, sentence-transformers layout
+```
+
+- **Page encoder** (`models/page_student.rs`, CUDA only) — ViT with a learned position table,
+  2×2 token merge, three mixer blocks and a linear head: one L2-normalised 128-d vector per
+  32×32-pixel cell, about 1,330 vectors for a letter page. bf16 GEMMs through the auto-tuned
+  cuBLASLt path, flash attention, f32 residual stream, exact (erf) GELU.
+- **Query reader** (`models/query_reader.rs`) — ModernBERT encoder with a ColBERT-style head
+  whose per-token weights are folded into the vectors, so a page scores with plain MaxSim.
+  Runs on any device; `query_reader_fast.rs` is an AVX2 CPU implementation for servers
+  without a GPU.
+- **`PageStudentEmb`** (`models/page_student_emb.rs`) puts both behind `ColEmbedder`: decoding
+  and resizing run ahead on worker threads while the GPU encodes one page at a time, and
+  results come back in input order.
+- **CPU search** (`utils/maxsim.rs`) — MaxSim over stored bf16 page vectors without a GPU.
+
+**Exact input pixels.** Small pixel differences are enough to flip near-ties in a ranking, so
+the page path does not depend on which image library decodes or resizes:
+`utils/jpeg.rs` is a JPEG decoder whose output is bit-identical to libjpeg-turbo (baseline and
+progressive, the usual subsamplings; anything else falls back to the `image` crate), and
+`utils/resample.rs` reproduces Pillow's bicubic resize bit for bit. Both have AVX2 paths
+(`cargo test -p crane-core --test pixels` checks them against stored references).
+
+**Reproducible vectors.** The cuBLASLt tuner picks by stopwatch among algorithms that round
+differently. Near-ties now go to the first candidate, and with `CRANE_LT_CACHE=<file>` the
+choices are saved and reused, so the same pages give the same bytes on every run (this also
+applies to the ColQwen3.5 fused path).
+
+RTX 4090 (500 W) + Ryzen 9 5900X:
+
+| Step | Time |
+|---|---|
+| Page, decode + resize (1 core) | ~7 ms |
+| Page, GPU encode | 48–50 ms (about 20 pages/s end to end) |
+| Query, GPU reader | ~6 ms |
+| Query, CPU reader (`fast`) | 27–29 ms |
+| MaxSim over 100 pages, CPU | ~2.3 ms |
+
+Stored size is about 340 KB per page (bf16). On our in-domain retrieval exams the pair ranks
+on par with its teacher; that is a measurement on our documents, not a public benchmark.
+Vectors are not comparable with those of the ColQwen models: an index built with one model
+has to be rebuilt to use another.
+
 ## Environment flags
 
 Runtime knobs read by the library (all optional; defaults in **bold**):
@@ -137,6 +198,13 @@ Runtime knobs read by the library (all optional; defaults in **bold**):
 | `CRANE_GDN_KERNEL=0` | previous GDN scan when the fused decoder is off (and in Argus). |
 | `CRANE_LT_TUNE=0` | keep cuBLASLt's default algorithm instead of timing candidates on first use. |
 | `CRANE_LT_WS_MB=<MB>` | tuned-GEMM workspace per encoding thread (**64**). |
+| `CRANE_LT_CACHE=<file>` | save and reuse the tuner's choices: identical vectors on every run with that GPU and cuBLAS version, and no tuning pause at start (**unset**). |
+| `CRANE_STUDENT_DECODE_THREADS=<n>` | page student: CPU threads that decode and resize ahead of the GPU (**up to 8**). |
+| `CRANE_STUDENT_EPILOGUE=<0\|1\|2>` | page student: **1** = qkv bias inside the GEMM (exact); 0 = previous glue kernels; 2 = also cuBLASLt's GELU, which is the tanh approximation (faster, not exact). |
+| `CRANE_READER_THREADS=<n>` | CPU query reader threads (**8**). |
+| `CRANE_READER_F16=1` | CPU query reader with f16 weights (smaller, not exact; **off**). |
+| `CRANE_READER_HUGE=0` | CPU query reader without huge pages (**on**). |
+| `CRANE_JPEG_SCALAR=1` / `CRANE_RESIZE_SCALAR=1` | force the scalar JPEG decoder / resize (same output as AVX2; for checking). |
 | `CRANE_KPROF=1` | per-kernel timing (synchronous; with `CRANE_PROFILE=1`). |
 | `CRANE_FP8_WS=<MB>` | cuBLASLt FP8 workspace (**32**). |
 | `CRANE_FP8_FASTACC=0` | disable FP8 fast accumulation (**on**). |
