@@ -4,13 +4,17 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# candle is pinned: 0.11.1 does not build with the Rust toolchain this project uses, and the
-# repository does not track Cargo.lock, so a fresh checkout would otherwise pick it up.
-# candle-kernels and cudarc are pinned for the same reason (see the `cuda` feature): with the
-# newer ones the same code runs much slower and gives different outputs.
-# zune-jpeg (the `image` crate's JPEG decoder) is pinned because 0.5.17 decodes to different
-# pixels than 0.5.15, which shifts the embeddings of every model that reads pages through it.
-zune-jpeg = "=0.5.15"
+# These crates are pinned because the repository does not track Cargo.lock, so a fresh
+# checkout would otherwise resolve newer releases than the ones the models were validated
+# (and production was built) with:
+# - candle 0.11.1 does not build with the Rust toolchain this project uses;
+# - candle-kernels 0.11.1 changes outputs at rounding level (measured on the page student:
+#   60 of 160 pages no longer bit-identical; speed unchanged). cudarc is kept on the same
+#   release for an identical GPU stack (0.19.10 measured: same bytes, same speed);
+# - zune-jpeg (the `image` crate's JPEG decoder) from 0.5.17 on decodes to different pixels
+#   (0.77 % of values, up to 4 levels), which moves the embeddings of every model that reads
+#   pages through it. 0.5.12 is what production was built with; 0.5.15 gives the same pixels.
+zune-jpeg = "=0.5.12"
 zune-core = "=0.5.1"
 anyhow = "1.0.97"
 rayon = "1.10"
