@@ -1,3 +1,5 @@
 [workspace]
 members = ["crane-core", "example"]
+# Built only as a dependency of crane-core's `flash-attn` feature (it needs CUDA).
+exclude = ["third_party/candle-flash-attn"]
 resolver = "2"

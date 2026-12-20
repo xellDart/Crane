@@ -45,6 +45,7 @@ path = "src/gdn_parity.rs"
 [[bin]]
 name = "fp8_test"
 path = "src/fp8_test.rs"
+required-features = ["cuda"]
 
 [[bin]]
 name = "page_bench"
@@ -71,3 +72,13 @@ path = "src/search_bench.rs"
 name = "jpeg_check"
 path = "src/jpeg_check.rs"
 required-features = ["libjpeg"]
+
+[[bin]]
+name = "gemm_bench"
+path = "src/gemm_bench.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "attn_bench"
+path = "src/attn_bench.rs"
+required-features = ["cuda"]

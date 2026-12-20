@@ -22,7 +22,7 @@ multi-vector retrievers and share the MaxSim scoring path.
 | **ops** — ColQwen3-4B | `ops_colqwen3` | Qwen3-VL (all full-attention) | `custom_text_proj` → L2 | the original path; 98% GEMM-bound; fastest |
 | **Vultron** — ColQwen3.5-8B | `qwen3_5` | Qwen3.5-VL **hybrid** (24 GatedDeltaNet + 8 full-attn) | `custom_text_proj` → 320-d → L2 | ColPali-style; #1 in-domain on our legal docs |
 | **Argus** — ColQwen3.5-9B | `argus_colqwen35` | Qwen3.5-VL **hybrid** (shared with Vultron) | MoE retrieval head | same backbone + Mixture-of-Experts head |
-| **Page student** | `page_student` | ViT (27 blocks, 1152-d) + 2×2 merge + 3 mixer blocks; ModernBERT query reader | linear → 128-d → L2 | CUDA builds only; ~50 ms/page; see [Page student](#page-student) |
+| **Page student** | `page_student` | ViT (27 blocks, 1152-d) + 2×2 merge + 3 mixer blocks; ModernBERT query reader | linear → 128-d → L2 | CUDA builds only; ~45 ms/page; see [Page student](#page-student) |
 
 The two Qwen3.5-VL models add a **Gated Delta Net** (linear-attention) hybrid backbone;
 ops has none (pure full-attention), so the GDN-specific optimizations below apply only to
@@ -82,8 +82,10 @@ cached on-GPU passage tensor, and `encode_images_from_bytes` for disk-free encod
 `argus_oracle_test`, `argus_eval`, `col_eval` (generic eval over any model → results
 JSON), `gdn_parity` (recurrent-vs-chunked scan parity), `fp8_test`, `embed_dump` (pages or
 queries of any model → binary dump). For the page student: `student_dump` (pages),
-`reader_dump` (queries; `cpu`, `cuda` or `fast`), `search_bench` (CPU MaxSim) and
-`jpeg_check` (own JPEG decoder against the system libjpeg; needs `--features libjpeg`).
+`reader_dump` (queries; `cpu`, `cuda` or `fast`), `search_bench` (CPU MaxSim),
+`jpeg_check` (own JPEG decoder against the system libjpeg; needs `--features libjpeg`),
+`gemm_bench` (its GEMM shapes through the tuned cuBLASLt path) and `attn_bench` (flash
+attention at several head sizes).
 
 ## Optimizations
 
@@ -93,7 +95,7 @@ where possible) and, for the lossy ones (bf16 scan, FP8), against **retrieval ra
 real documents**, not just cosine.
 
 ### Full-attention path (all models)
-- **Flash Attention v2** (`flash-attn`, SM_80+) — non-causal vision, causal decoder prefill; masks handled internally.
+- **Flash Attention v2** (`flash-attn`, SM_80+) — non-causal vision, causal decoder prefill; masks handled internally. Built from `third_party/candle-flash-attn`, the published `candle-flash-attn` 0.11.0 plus one kernel for head size 80 (its `NOTICE.md` lists the changes).
 - **Flash-native `(B,S,H,D)` decoder** — Q/K/V stay in `(batch, seq, heads, dim)`; partial RoPE via `rope_thd` in-layout, no transpose round-trips.
 - **Fused CUDA kernels** (BF16→PTX at build): residual **add+RMSNorm**, **SiLU(gate)·up** SwiGLU, fused QKV + fused gate+up projections.
 - **Vision pipeline** — parallel CPU `smart_resize`/CatmullRom on rayon; pipelined encode through a bounded `sync_channel(8)`; on-device patchify + normalize; per-image forwards keep output bit-stable.
@@ -144,7 +146,10 @@ repository.
 - **Page encoder** (`models/page_student.rs`, CUDA only) — ViT with a learned position table,
   2×2 token merge, three mixer blocks and a linear head: one L2-normalised 128-d vector per
   32×32-pixel cell, about 1,330 vectors for a letter page. bf16 GEMMs through the auto-tuned
-  cuBLASLt path, flash attention, f32 residual stream, exact (erf) GELU.
+  cuBLASLt path, flash attention, f32 residual stream, exact (erf) GELU. Its 72-wide heads
+  have no flash kernel of their own (the nearest is 96), so at load they are widened to 80
+  with zero weights in `qkv` and `proj`: q, k and v leave the GEMM already in that layout and
+  run on the 80 kernel. Same output bit for bit, about 13 % less attention time.
 - **Query reader** (`models/query_reader.rs`) — ModernBERT encoder with a ColBERT-style head
   whose per-token weights are folded into the vectors, so a page scores with plain MaxSim.
   Runs on any device; `query_reader_fast.rs` is an AVX2 CPU implementation for servers
@@ -161,17 +166,27 @@ progressive, the usual subsamplings; anything else falls back to the `image` cra
 `utils/resample.rs` reproduces Pillow's bicubic resize bit for bit. Both have AVX2 paths
 (`cargo test -p crane-core --test pixels` checks them against stored references).
 
-**Reproducible vectors.** The cuBLASLt tuner picks by stopwatch among algorithms that round
-differently. Near-ties now go to the first candidate, and with `CRANE_LT_CACHE=<file>` the
-choices are saved and reused, so the same pages give the same bytes on every run (this also
-applies to the ColQwen3.5 fused path).
+**Tuned GEMMs, reproducible vectors.** On first use of a GEMM shape the cuBLASLt tuner times
+every configuration the library accepts, not only the handful its heuristic proposes (on a
+4090 the heuristic's best was 1.5× slower than the best available for the widest GEMM here).
+Algorithms round differently and near-ties are decided by a stopwatch, so the choices are
+written to a file and reused: by default `~/.cache/crane/lt_<GPU>_cublas<version>.cache`
+(`CRANE_LT_CACHE` to move or disable it). With the file in place the same pages give the same
+bytes on every run and there is no tuning pause at start; without it the first pages of each
+new size take a few tens of milliseconds longer.
+
+The file is shared with the ColQwen3.5 fused path, which keeps timing only the heuristic's
+candidates: the wider search is on per model, once its retrieval was checked with it. It can
+be forced with `CRANE_LT_TUNE=2` (Vultron-8B: 162 → 151 ms/page and recall within noise on
+our test set, but 5 % of its vectors move below cosine 0.9 against the default choice, so do
+not mix it with an index built without it).
 
 RTX 4090 (500 W) + Ryzen 9 5900X:
 
 | Step | Time |
 |---|---|
 | Page, decode + resize (1 core) | ~7 ms |
-| Page, GPU encode | 48–50 ms (about 20 pages/s end to end) |
+| Page, GPU encode | 44–46 ms (about 22 pages/s end to end) |
 | Query, GPU reader | ~6 ms |
 | Query, CPU reader (`fast`) | 27–29 ms |
 | MaxSim over 100 pages, CPU | ~2.3 ms |
@@ -196,10 +211,11 @@ Runtime knobs read by the library (all optional; defaults in **bold**):
 | `CRANE_VISION_KERNEL=0` | use the previous vision path. |
 | `CRANE_VISION_GELU_HF=0` | restore the previous vision GELU variants. |
 | `CRANE_GDN_KERNEL=0` | previous GDN scan when the fused decoder is off (and in Argus). |
-| `CRANE_LT_TUNE=0` | keep cuBLASLt's default algorithm instead of timing candidates on first use. |
+| `CRANE_LT_TUNE=<0\|1\|2>` | GEMM tuner for every model: 2 = time every configuration cuBLASLt accepts, 1 = only its heuristic's candidates, 0 = keep its default algorithm. Default: 2 for the page student, 1 for the rest. |
 | `CRANE_LT_WS_MB=<MB>` | tuned-GEMM workspace per encoding thread (**64**). |
-| `CRANE_LT_CACHE=<file>` | save and reuse the tuner's choices: identical vectors on every run with that GPU and cuBLAS version, and no tuning pause at start (**unset**). |
+| `CRANE_LT_CACHE=<file>` | where the tuner's choices are saved and reused (identical vectors on every run with that GPU and cuBLAS version, no tuning pause at start). Default `~/.cache/crane/lt_<GPU>_cublas<version>.cache`; `0` disables saving. |
 | `CRANE_STUDENT_DECODE_THREADS=<n>` | page student: CPU threads that decode and resize ahead of the GPU (**up to 8**). |
+| `CRANE_STUDENT_PAD_HEADS=0` | page student: keep the 72-wide heads on the 96 flash kernel instead of widening them to 80 (same output, slower). |
 | `CRANE_STUDENT_EPILOGUE=<0\|1\|2>` | page student: **1** = qkv bias inside the GEMM (exact); 0 = previous glue kernels; 2 = also cuBLASLt's GELU, which is the tanh approximation (faster, not exact). |
 | `CRANE_READER_THREADS=<n>` | CPU query reader threads (**8**). |
 | `CRANE_READER_F16=1` | CPU query reader with f16 weights (smaller, not exact; **off**). |

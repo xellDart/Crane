@@ -73,6 +73,25 @@ fn decode_jpeg(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
     }
 }
 
+/// Head size the attention runs at. FlashAttention has kernels for 64 and 96 and, in the copy
+/// vendored here, 80: heads of 65..79 are widened to 80 (`CRANE_STUDENT_PAD_HEADS=0` leaves
+/// them on the 96 kernel). Same output bit for bit, about 13 % less attention time.
+fn padded_head(hd: usize) -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| cfg!(feature = "flash-attn") && std::env::var("CRANE_STUDENT_PAD_HEADS").map(|v| v != "0").unwrap_or(true));
+    if on && (65..80).contains(&hd) { 80 } else { hd }
+}
+
+#[cfg(feature = "flash-attn")]
+fn attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Tensor> {
+    fo::attention::flash_attention_3d_scaled(q, k, v, scale)
+}
+
+#[cfg(not(feature = "flash-attn"))]
+fn attention(q: &Tensor, k: &Tensor, v: &Tensor, _scale: f32) -> Result<Tensor> {
+    fo::attention::scaled_dot_product_attention_3d(q, k, v)
+}
+
 fn epilogue_level() -> u8 {
     static L: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *L.get_or_init(|| std::env::var("CRANE_STUDENT_EPILOGUE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
@@ -86,28 +105,44 @@ impl PageStudent {
         let t = candle_core::safetensors::load(format!("{dir}/model.safetensors"), &Device::Cpu)?;
         let get = |k: &str| t.get(k).cloned().ok_or_else(|| candle_core::Error::Msg(format!("missing tensor {k}")));
         let half = |k: &str| get(k)?.to_dtype(DType::BF16)?.to_device(dev)?.contiguous();
-        let lin = |k: &str| -> Result<(LtWeight, Tensor)> { Ok((LtWeight::new(&half(&format!("{k}.weight"))?, false)?, half(&format!("{k}.bias"))?)) };
+        let lin = |k: &str| -> Result<(LtWeight, Tensor)> { Ok((LtWeight::new(&half(&format!("{k}.weight"))?, false)?.searched(), half(&format!("{k}.bias"))?)) };
         let ln = |k: &str| -> Result<(Tensor, Tensor)> { Ok((half(&format!("{k}.weight"))?, half(&format!("{k}.bias"))?)) };
-        let block = |p: String| -> Result<Block> {
+        // Heads whose size has no attention kernel of its own (72 here: the nearest is 96) are
+        // widened with zero weights to the next multiple of 16, so q, k and v come out of the
+        // GEMM already in the layout of a tighter kernel and `proj` reads it back. Zeros add
+        // nothing to a dot product: same function, no extra pass.
+        let block = |p: String, heads: usize| -> Result<Block> {
+            let (mut qkv, mut proj) = (lin(&format!("{p}.qkv"))?, lin(&format!("{p}.proj"))?);
+            let (out, dim) = proj.0.w.dims2()?;
+            let (hd, hp) = (out / heads, padded_head(out / heads));
+            if hp != hd {
+                let z = |shape: &[usize]| Tensor::zeros(shape, DType::BF16, dev);
+                let w = Tensor::cat(&[qkv.0.w.reshape((3 * heads, hd, dim))?, z(&[3 * heads, hp - hd, dim])?], 1)?.reshape((3 * heads * hp, dim))?;
+                let b = Tensor::cat(&[qkv.1.reshape((3 * heads, hd))?, z(&[3 * heads, hp - hd])?], 1)?.flatten_all()?.contiguous()?;
+                let pw = Tensor::cat(&[proj.0.w.reshape((out, heads, hd))?, z(&[out, heads, hp - hd])?], 2)?.reshape((out, heads * hp))?;
+                qkv = (LtWeight::new(&w, false)?.searched(), b);
+                proj = (LtWeight::new(&pw, false)?.searched(), proj.1);
+            }
             Ok(Block {
-                ln1: ln(&format!("{p}.norm1"))?, ln2: ln(&format!("{p}.norm2"))?, qkv: lin(&format!("{p}.qkv"))?,
-                proj: lin(&format!("{p}.proj"))?, fc1: lin(&format!("{p}.fc1"))?, fc2: lin(&format!("{p}.fc2"))?,
+                ln1: ln(&format!("{p}.norm1"))?, ln2: ln(&format!("{p}.norm2"))?, qkv,
+                proj, fc1: lin(&format!("{p}.fc1"))?, fc2: lin(&format!("{p}.fc2"))?,
             })
         };
         fo::ensure_mempool_cached(dev);
         let dim = n("dim")?;
-        let blocks = (0..n("depth")?).map(|i| block(format!("blocks.{i}"))).collect::<Result<Vec<_>>>()?;
-        let mix = (0..n("mix_depth")?).map(|i| block(format!("mix.{i}"))).collect::<Result<Vec<_>>>()?;
+        let (heads, mix_heads) = (n("heads")?, n("mix_heads")?);
+        let blocks = (0..n("depth")?).map(|i| block(format!("blocks.{i}"), heads)).collect::<Result<Vec<_>>>()?;
+        let mix = (0..n("mix_depth")?).map(|i| block(format!("mix.{i}"), mix_heads)).collect::<Result<Vec<_>>>()?;
         Ok(Self {
             dev: dev.clone(),
             blocks, mix,
-            embed: LtWeight::new(&half("embed.weight")?, false)?,
+            embed: LtWeight::new(&half("embed.weight")?, false)?.searched(),
             zero_bias: Tensor::zeros(dim, DType::BF16, dev)?,
             pos: get("pos")?.flatten_all()?.to_vec1::<f32>()?,
             pos_side: n("pos_side")?,
             pre: get("pre")?.to_dtype(DType::F32)?.to_device(dev)?,
             norm: ln("norm")?, merge: lin("merge")?, onorm: ln("onorm")?,
-            out: (LtWeight::new(&half("out.weight")?, false)?, get("out.bias")?.to_dtype(DType::F32)?.to_device(dev)?),
+            out: (LtWeight::new(&half("out.weight")?, false)?.searched(), get("out.bias")?.to_dtype(DType::F32)?.to_device(dev)?),
             mean: get("mean")?.to_dtype(DType::F32)?.to_device(dev)?, std: get("std")?.to_dtype(DType::F32)?.to_device(dev)?,
             dim, heads: n("heads")?, mix_dim: n("mix_dim")?, mix_heads: n("mix_heads")?, patch: n("patch")?,
             max_pixels: n("max_pixels")?, min_pixels: n("min_pixels")?,
@@ -199,7 +234,10 @@ impl PageStudent {
     /// the pending (fc2 output, fc2 bias) that the next norm must add.
     fn run(&self, blocks: &[Block], res: &Tensor, heads: usize) -> Result<Option<(Tensor, Tensor)>> {
         let (n, d) = res.dims2()?;
-        let hd = d / heads;
+        // `hp`: head size on the wire (see `padded_head`); the softmax scale stays the model's.
+        let (hd, hp) = (d / heads, blocks.first().map_or(Ok(d / heads), |b| b.qkv.0.w.dim(0).map(|o| o / (3 * heads)))?);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let hd = hp;
         let cos = Tensor::ones((n, hd / 2), DType::F32, &self.dev)?;
         let sin = Tensor::zeros((n, hd / 2), DType::F32, &self.dev)?;
         let mut pending: Option<(Tensor, Tensor)> = None;
@@ -218,7 +256,7 @@ impl PageStudent {
                 let qkv = lt_linear(&x, &b.qkv.0)?;
                 fo::vis_qkv_rope(&qkv, &b.qkv.1, &cos, &sin, heads, hd)?
             };
-            let a = fo::kprof(|| format!("attention d{d}"), &self.dev, || fo::attention::scaled_dot_product_attention_3d(&q, &k, &v)?.contiguous())?.reshape((n, d))?;
+            let a = fo::kprof(|| format!("attention d{d}"), &self.dev, || attention(&q, &k, &v, scale)?.contiguous())?.reshape((n, heads * hd))?;
             let a = lt_linear(&a, &b.proj.0)?;
             let x = fo::vis_add_ln(res, Some((&a, &b.proj.1)), &b.ln2.0, &b.ln2.1, 1e-6)?;
             let m = if ep >= 2 {

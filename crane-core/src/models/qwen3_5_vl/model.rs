@@ -604,7 +604,7 @@ impl VisionModel {
     fn forward_fused(&self, pixels: &Tensor, grid_thw: &Tensor) -> candle_core::Result<Tensor> {
         use crate::fused_ops as fo;
         // Auto-tuned cuBLASLt instead of cuBLAS' default algorithm.
-        let gemm = |x: &Tensor, l: &Linear| fo::lt::lt_linear(x, &fo::lt::LtWeight { w: l.weight().clone(), scale: None });
+        let gemm = |x: &Tensor, l: &Linear| fo::lt::lt_linear(x, &fo::lt::LtWeight { w: l.weight().clone(), scale: None, search: false });
         let bias = |l: &Linear| l.bias().cloned().ok_or_else(|| candle_core::Error::Msg("vision: missing bias".into()));
         let ln = |l: &LayerNorm| -> candle_core::Result<(Tensor, Tensor)> {
             let b = l.bias().cloned().ok_or_else(|| candle_core::Error::Msg("vision: missing LN bias".into()))?;

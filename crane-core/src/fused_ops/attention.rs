@@ -76,6 +76,13 @@ fn flash_attn_3d(
     out.squeeze(0)
 }
 
+/// Non-causal attention over `(S, H, D)` tensors with an explicit softmax scale, for callers
+/// whose head size on the wire is not the model's (zero-padded heads). CUDA + flash-attn only.
+#[cfg(feature = "flash-attn")]
+pub fn flash_attention_3d_scaled(q: &Tensor, k: &Tensor, v: &Tensor, softmax_scale: f32) -> Result<Tensor> {
+    candle_flash_attn::flash_attn(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, softmax_scale, false)?.squeeze(0)
+}
+
 /// Standard manual SDPA implementation (fallback).
 ///
 /// Handles GQA head expansion internally. Supports optional additive mask.

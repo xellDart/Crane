@@ -1,0 +1,25 @@
+# Vendored copy of candle-flash-attn 0.11.0 with one extra kernel. See NOTICE.md.
+[package]
+name = "candle-flash-attn"
+version = "0.11.0"
+edition = "2021"
+build = "build.rs"
+description = "Flash attention layer for the candle ML framework (vendored by Crane, plus a head-size-80 kernel)."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = []
+cudnn = ["candle/cudnn"]
+
+[lib]
+name = "candle_flash_attn"
+path = "src/lib.rs"
+
+[dependencies]
+candle = { version = "=0.11.0", package = "candle-core", features = ["cuda"] }
+half = { version = "2.3.1", features = ["num-traits"] }
+
+[build-dependencies]
+anyhow = { version = "1", features = ["backtrace"] }
+cudaforge = "0.1.2"
