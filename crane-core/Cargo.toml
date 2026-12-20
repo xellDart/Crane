@@ -4,29 +4,39 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+# candle is pinned: 0.11.1 does not build with the Rust toolchain this project uses, and the
+# repository does not track Cargo.lock, so a fresh checkout would otherwise pick it up.
+# candle-kernels and cudarc are pinned for the same reason (see the `cuda` feature): with the
+# newer ones the same code runs much slower and gives different outputs.
+# zune-jpeg (the `image` crate's JPEG decoder) is pinned because 0.5.17 decodes to different
+# pixels than 0.5.15, which shifts the embeddings of every model that reads pages through it.
+zune-jpeg = "=0.5.15"
+zune-core = "=0.5.1"
 anyhow = "1.0.97"
 rayon = "1.10"
 
-candle-nn = "^0.11"
-candle-transformers = "0.11"
+candle-nn = "=0.11.0"
+candle-transformers = "=0.11.0"
 serde = "1.0.219"
 serde_json = "1.0.140"
 tokenizers = "0.22.2"
 
-candle-flash-attn = { version = "0.11", optional = true }
+candle-flash-attn = { version = "=0.11.0", optional = true }
+candle-kernels = { version = "=0.11.0", optional = true }
+cudarc = { version = "=0.19.8", optional = true, default-features = false }
 intel-mkl-src = { version = "0.8.1", optional = true }
 image = "0.25.9"
 half = "2"
 libc = "0.2"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-candle-core = { version = "0.11", features = ["metal"] }
+candle-core = { version = "=0.11.0", features = ["metal"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
-candle-core = { version = "0.11", features = ["accelerate"] }
+candle-core = { version = "=0.11.0", features = ["accelerate"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-candle-core = { version = "0.11" }
+candle-core = { version = "=0.11.0" }
 
 [features]
 cuda = [
@@ -34,6 +44,8 @@ cuda = [
     "candle-nn/cuda",
     "candle-transformers/cuda",
     "dep:bindgen_cuda",
+    "dep:candle-kernels",
+    "dep:cudarc",
 ]
 flash-attn = [
     "cuda",
