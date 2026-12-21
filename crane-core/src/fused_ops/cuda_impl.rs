@@ -779,6 +779,55 @@ pub fn chunk_delta_invert(a: &Tensor, g: usize, c: usize) -> Result<Tensor> {
     Ok(out)
 }
 
+/// Same contract as [`chunk_delta_invert`] (exact inverse of `I - a` for
+/// strictly-lower-triangular `a`), computed via repeated squaring instead of
+/// forward substitution: `ceil(log2(C))` fully-parallel doubling steps
+/// instead of `C-1` sequential rows. Experimental: no model uses it,
+/// pending a benchmarked A/B (see `chunk_delta_invert_sq_f32` in
+/// `kernels/fused_ops.cu` for the derivation).
+pub fn chunk_delta_invert_sq(a: &Tensor, g: usize, c: usize) -> Result<Tensor> {
+    let a = a.contiguous()?;
+    if a.dtype() != DType::F32 {
+        candle_core::bail!("chunk_delta_invert_sq: f32 only");
+    }
+    let dev = match a.device() {
+        Device::Cuda(d) => d.clone(),
+        _ => candle_core::bail!("chunk_delta_invert_sq: CUDA only"),
+    };
+    let func = load_func!(&dev, "chunk_delta_invert_sq_f32")?;
+    let cfg = LaunchConfig {
+        grid_dim: (g as u32, 1, 1),
+        block_dim: (c as u32, 1, 1),
+        shared_mem_bytes: (2 * c * c * 4) as u32,
+    };
+    let out = Tensor::zeros((g, c, c), DType::F32, a.device())?;
+    {
+        let (a_g, a_l) = a.storage_and_layout();
+        let (o_g, _) = out.storage_and_layout();
+        let a_cuda = match &*a_g {
+            candle_core::Storage::Cuda(s) => s,
+            _ => unreachable!(),
+        };
+        let o_cuda = match &*o_g {
+            candle_core::Storage::Cuda(s) => s,
+            _ => unreachable!(),
+        };
+        match (&a_cuda.slice, &o_cuda.slice) {
+            (CudaStorageSlice::F32(a_s), CudaStorageSlice::F32(o_s)) => {
+                let a_s = a_s.slice(a_l.start_offset()..);
+                let c_i32 = c as i32;
+                let mut builder = func.builder();
+                builder.arg(&a_s);
+                builder.arg(o_s);
+                builder.arg(&c_i32);
+                unsafe { builder.launch(cfg) }.w()?;
+            }
+            _ => candle_core::bail!("chunk_delta_invert_sq: f32 only"),
+        }
+    }
+    Ok(out)
+}
+
 // =====================================================================
 // Fused gated RMSNorm: rmsnorm(x)*weight * silu(gate)
 // =====================================================================

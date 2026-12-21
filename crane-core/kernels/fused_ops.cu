@@ -677,6 +677,67 @@ extern "C" __global__ void chunk_delta_invert_f32(
 }
 
 // =====================================================================
+// Chunked delta-rule intra-chunk inverse (repeated squaring).
+// `a` (G,C,C) is strictly-lower-triangular, hence nilpotent: a^C = 0 exactly.
+// So (I-a)^-1 = sum_{k=0}^{C-1} a^k, computed exactly in ceil(log2(C)) doubling
+// steps instead of the C-1 sequential forward-substitution steps above:
+//   P0 = I + a
+//   L_{s+1} = L_s @ L_s                 (L_0 = a)
+//   P_{s+1} = P_s + P_s @ L_{s+1}       (extends coverage to a^(2^(s+1)-1))
+// After ceil(log2(C)) steps, P covers a^0..a^(C-1) exactly (higher powers are
+// zero, so overshooting past C-1 is harmless). Same one-block-per-group shape
+// and shared-mem budget as the substitution kernel (2*C*C f32), but only
+// ~2*ceil(log2 C) syncthreads instead of ~2*(C-1), and every step is a full
+// C-wide parallel matmul instead of a shrinking triangular slice.
+// =====================================================================
+extern "C" __global__ void chunk_delta_invert_sq_f32(
+    const float *__restrict__ a, float *__restrict__ out, const int C
+) {
+    extern __shared__ float sh[];   // [0..C*C)=L, [C*C..2*C*C)=P
+    float *L = sh;
+    float *P = sh + C * C;
+    const int g = blockIdx.x;
+    const int j = threadIdx.x;        // column, one thread per column
+    const float *ag = a + (long)g * C * C;
+    float *og = out + (long)g * C * C;
+
+    for (int i = 0; i < C; ++i) {
+        float v = ag[i * C + j];
+        L[i * C + j] = v;
+        P[i * C + j] = v + (i == j ? 1.0f : 0.0f);
+    }
+    __syncthreads();
+
+    int steps = 0;
+    for (int n = 1; n < C; n <<= 1) steps++;
+
+    float col[128]; // C <= 128, one thread's output column for this step
+    for (int s = 0; s < steps; ++s) {
+        // col[i] = (L @ L)[i,j], read entirely from the not-yet-overwritten L.
+        for (int i = 0; i < C; ++i) {
+            float acc = 0.f;
+            for (int k = 0; k < C; ++k) acc += L[i * C + k] * L[k * C + j];
+            col[i] = acc;
+        }
+        __syncthreads(); // all threads done reading old L before we overwrite it
+        for (int i = 0; i < C; ++i) L[i * C + j] = col[i];
+        __syncthreads(); // new L fully visible before using it against P
+
+        // col[i] = (P + P @ Lnew)[i,j], read old P + fresh L.
+        for (int i = 0; i < C; ++i) {
+            float acc = P[i * C + j];
+            for (int k = 0; k < C; ++k) acc += P[i * C + k] * L[k * C + j];
+            col[i] = acc;
+        }
+        __syncthreads(); // all threads done reading old P before we overwrite it
+        for (int i = 0; i < C; ++i) P[i * C + j] = col[i];
+        __syncthreads();
+    }
+
+    for (int i = 0; i < C; ++i) og[i * C + j] = P[i * C + j];
+}
+
+// =====================================================================
 // Fused gated RMSNorm: out = rmsnorm(x)*weight * silu(gate).
 //   x: (rows, D) f32 ; gate,weight: bf16 ; out: (rows, D) bf16.
 // One block per row; block-reduces sum(x^2) over D.

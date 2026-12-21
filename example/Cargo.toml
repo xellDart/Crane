@@ -82,3 +82,12 @@ required-features = ["cuda"]
 name = "attn_bench"
 path = "src/attn_bench.rs"
 required-features = ["cuda"]
+
+[[bin]]
+name = "search_eval"
+path = "src/search_eval.rs"
+
+[[bin]]
+name = "gdn_invert_bench"
+path = "src/gdn_invert_bench.rs"
+required-features = ["cuda"]
