@@ -153,7 +153,9 @@ repository.
 - **Query reader** (`models/query_reader.rs`) — ModernBERT encoder with a ColBERT-style head
   whose per-token weights are folded into the vectors, so a page scores with plain MaxSim.
   Runs on any device; `query_reader_fast.rs` is an AVX2 CPU implementation for servers
-  without a GPU.
+  without a GPU. It packs the weights once in panels of 6 rows and keeps activations in
+  groups of 16 tokens, so memory is read in order: 27 → 19 ms per question (8 threads) and
+  the same vectors (cosine 1.000000000 against the reference on 417 questions).
 - **`PageStudentEmb`** (`models/page_student_emb.rs`) puts both behind `ColEmbedder`: decoding
   and resizing run ahead on worker threads while the GPU encodes one page at a time, and
   results come back in input order.
@@ -188,7 +190,7 @@ RTX 4090 (500 W) + Ryzen 9 5900X:
 | Page, decode + resize (1 core) | ~7 ms |
 | Page, GPU encode | 44–46 ms (about 22 pages/s end to end) |
 | Query, GPU reader | ~6 ms |
-| Query, CPU reader (`fast`) | 27–29 ms |
+| Query, CPU reader (`fast`) | ~19 ms (8 threads), ~22 ms (4 threads) |
 | MaxSim over 100 pages, CPU | ~2.3 ms |
 
 Stored size is about 340 KB per page (bf16). On our in-domain retrieval exams the pair ranks

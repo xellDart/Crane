@@ -1,12 +1,13 @@
 //! CPU fast path for the query reader (x86-64 with AVX2 + FMA).
 //!
-//! Same model and weights as `query_reader`, written against raw f32 buffers. Activations
-//! are kept feature-major, `a[feature][token]` with tokens padded to a multiple of 8, so
-//! every kernel vectorises across the tokens of the (short) query:
-//!  - a linear layer streams each weight row once and updates all tokens with FMAs;
-//!  - norms, rotary, GeGLU and attention are element-wise or axpy loops over token lanes.
+//! Same model and weights as `query_reader`, written against raw f32 buffers. Two layouts
+//! make it fast:
+//!  - activations go in groups of 16 tokens, `a[group][feature][16]` (padding lanes are
+//!    zero), so every kernel vectorises across tokens and reads memory in order;
+//!  - weights are packed once in panels of 6 rows, `w[panel][column][6]`: the 6 x 16 kernel
+//!    streams a panel from RAM for the first group and from cache for the others.
 //! Linear layers and attention heads run on a private spinning pool (`utils::spin_pool`):
-//! a query has ~110 parallel regions of ~0.2 ms, too short for sleeping workers.
+//! a query has ~110 parallel regions of ~0.1 ms, too short for sleeping workers.
 
 use crate::utils::spin_pool::SpinPool;
 use std::arch::x86_64::*;
@@ -54,19 +55,38 @@ impl<T> Drop for Buf<T> {
     }
 }
 
-/// A linear weight, [out][in] row-major. `Half` stores IEEE f16 (half the memory traffic;
-/// widened exactly to f32 chunk by chunk, but the weights themselves are rounded).
-enum Weight {
-    Full(Buf<f32>),
-    Half(Buf<u16>),
+/// Tokens per activation group and rows per weight panel.
+const LANES: usize = 16;
+const ROWS: usize = 6;
+
+/// A linear weight [out][in] packed as [panel][in][ROWS]; missing rows are zero. `half`
+/// stores IEEE f16 (half the memory; widened exactly to f32, but the weights are rounded).
+struct Weight {
+    full: Option<Buf<f32>>,
+    half: Option<Buf<u16>>,
+    inputs: usize,
+    panels: usize,
 }
 
 impl Weight {
-    fn new(w: Vec<f32>, half: bool) -> Self {
-        if half { Weight::Half(Buf::new(&w.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect::<Vec<_>>())) } else { Weight::Full(Buf::new(&w)) }
+    fn new(w: Vec<f32>, inputs: usize, half: bool) -> Self {
+        let out = w.len() / inputs;
+        let panels = out.div_ceil(ROWS);
+        let mut packed = vec![0f32; panels * inputs * ROWS];
+        for (r, row) in w.chunks_exact(inputs).enumerate() {
+            let panel = &mut packed[r / ROWS * inputs * ROWS..];
+            for (k, &v) in row.iter().enumerate() { panel[k * ROWS + r % ROWS] = v; }
+        }
+        let (full, half) = if half {
+            (None, Some(Buf::new(&packed.iter().map(|x| half::f16::from_f32(*x).to_bits()).collect::<Vec<_>>())))
+        } else {
+            (Some(Buf::new(&packed)), None)
+        };
+        Self { full, half, inputs, panels }
     }
-    fn len(&self) -> usize {
-        match self { Weight::Full(w) => w.len(), Weight::Half(w) => w.len() }
+    /// Rows per group in the output of `linear` (padded to whole panels).
+    fn rows(&self) -> usize {
+        self.panels * ROWS
     }
 }
 
@@ -91,7 +111,7 @@ pub struct FastReader {
     proj: Weight,
     /// Weight head (its bias shifts every logit equally, so the softmax ignores it).
     weight: Weight,
-    /// cos/sin per position: [pos][hd/2]
+    /// cos/sin per position: [group][hd/2][LANES]
     cos: Vec<f32>,
     sin: Vec<f32>,
     hidden: usize,
@@ -103,7 +123,6 @@ pub struct FastReader {
     eps: f32,
     special: Vec<u32>,
     pool: SpinPool,
-    threads: usize,
     /// One query at a time (the pool runs one region at a time); buffers are reused.
     work: std::sync::Mutex<Work>,
 }
@@ -118,6 +137,7 @@ struct Work {
     m: Vec<f32>,
     g: Vec<f32>,
     scratch: Vec<Vec<f32>>,
+    heads: Vec<Vec<f32>>,
 }
 
 /// A raw pointer that tasks may share: every task writes a disjoint range.
@@ -157,19 +177,26 @@ impl FastReader {
         let t = |k: &str| vec(&body, k);
         let (hidden, heads) = (n("hidden_size")?, n("num_attention_heads")?);
         let half = std::env::var("CRANE_READER_F16").map(|v| v == "1").unwrap_or(false);
+        let inter = n("intermediate_size")?;
         let layers = (0..n("num_hidden_layers")?).map(|i| {
             Ok(Layer {
                 attn_norm: t(&format!("layers.{i}.attn_norm.weight")).ok(),
-                qkv: Weight::new(t(&format!("layers.{i}.attn.Wqkv.weight"))?, half),
-                attn_out: Weight::new(t(&format!("layers.{i}.attn.Wo.weight"))?, half),
+                qkv: Weight::new(t(&format!("layers.{i}.attn.Wqkv.weight"))?, hidden, half),
+                attn_out: Weight::new(t(&format!("layers.{i}.attn.Wo.weight"))?, hidden, half),
                 mlp_norm: t(&format!("layers.{i}.mlp_norm.weight"))?,
-                mlp_in: Weight::new(t(&format!("layers.{i}.mlp.Wi.weight"))?, half),
-                mlp_out: Weight::new(t(&format!("layers.{i}.mlp.Wo.weight"))?, half),
+                mlp_in: Weight::new(t(&format!("layers.{i}.mlp.Wi.weight"))?, hidden, half),
+                mlp_out: Weight::new(t(&format!("layers.{i}.mlp.Wo.weight"))?, inter, half),
             })
         }).collect::<candle_core::Result<Vec<_>>>()?;
         let hd = hidden / heads;
         let inv: Vec<f32> = (0..hd).step_by(2).map(|i| 1f32 / theta.powf(i as f64 / hd as f64) as f32).collect();
-        let ang: Vec<f32> = (0..MAX_LEN).flat_map(|p| inv.iter().map(move |f| p as f32 * f)).collect();
+        let (mut cos, mut sin) = (vec![0f32; MAX_LEN * hd / 2], vec![0f32; MAX_LEN * hd / 2]);
+        for t in 0..MAX_LEN {
+            for (j, f) in inv.iter().enumerate() {
+                let at = (t / LANES * inv.len() + j) * LANES + t % LANES;
+                (sin[at], cos[at]) = (t as f32 * f).sin_cos();
+            }
+        }
         let mut tok = Tokenizer::from_file(format!("{dir}/tokenizer.json")).map_err(err)?;
         tok.with_padding(None);
         let threads = if threads > 0 { threads } else { std::env::var("CRANE_READER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8) };
@@ -181,19 +208,18 @@ impl FastReader {
             emb_norm: t("embeddings.norm.weight")?,
             layers,
             final_norm: t("final_norm.weight")?,
-            proj: Weight::new(proj, false),
-            weight: Weight::new(vec(&wh, "weight_head.weight")?, false),
-            cos: ang.iter().map(|a| a.cos()).collect(),
-            sin: ang.iter().map(|a| a.sin()).collect(),
+            proj: Weight::new(proj, hidden, false),
+            weight: Weight::new(vec(&wh, "weight_head.weight")?, hidden, false),
+            cos,
+            sin,
             hidden, heads,
-            inter: n("intermediate_size")?,
+            inter,
             dims,
             global_every: n("global_attn_every_n_layers")?,
             window: n("local_attention")? / 2,
             eps: cfg["norm_eps"].as_f64().unwrap_or(1e-5) as f32,
             special,
             pool: SpinPool::new(threads),
-            threads,
             work: std::sync::Mutex::new(Work::default()),
         })
     }
@@ -218,51 +244,35 @@ impl FastReader {
         r
     }
 
-    /// y[o][t] = sum_k w[o][k] * x[k][t]. `y` is resized, not cleared; `scratch`: one block per task.
-    unsafe fn linear(&self, w: &Weight, x: &[f32], k: usize, w8: usize, y: &mut Vec<f32>, scratch: &mut Vec<Vec<f32>>) {
+    /// y[g][o][lane] = sum_k w[o][k] * x[g][k][lane]; `y` gets `w.rows()` rows per group.
+    unsafe fn linear(&self, w: &Weight, x: &[f32], groups: usize, y: &mut Vec<f32>, scratch: &mut Vec<Vec<f32>>) {
+        const BATCH: usize = 4; // panels per task
         let t0 = std::time::Instant::now();
-        let out = w.len() / k;
-        y.resize(out * w8, 0.0);
-        const RC: usize = 36;
-        let rows = out.div_ceil(self.threads).div_ceil(RC) * RC;
-        let tasks = out.div_ceil(rows);
-        scratch.resize_with(scratch.len().max(tasks), Vec::new);
-        for sc in scratch.iter_mut().take(tasks) { if sc.len() < RC * k { sc.resize(RC * k, 0.0); } }
+        let (k, rows, size) = (w.inputs, w.rows(), w.inputs * ROWS);
+        assert!(x.len() >= groups * k * LANES);
+        y.resize(groups * rows * LANES, 0.0);
+        let tasks = w.panels.div_ceil(BATCH);
+        if w.half.is_some() {
+            scratch.resize_with(scratch.len().max(tasks), Vec::new);
+            for s in scratch.iter_mut().take(tasks) { if s.len() < size { s.resize(size, 0.0); } }
+        }
         let sp: Vec<Ptr> = scratch.iter_mut().map(|v| Ptr(v.as_mut_ptr())).collect();
-        // Cache blocking: a slice of `x` (KB features) stays in L1 while a few weight rows
-        // are swept over it; partial sums live in `y`. The weight rows are first copied
-        // (or widened) into a scratch block: one sequential read from RAM, then L2 hits.
-        let kb = (16384 / (4 * w8)).clamp(16, 256);
         let (yp, sp) = (Ptr(y.as_mut_ptr()), &sp);
-        self.pool.run(tasks, &|ti| {
+        self.pool.run(tasks, &|t| {
             let yp = yp;
-            let (t0, t1) = (ti * rows, ((ti + 1) * rows).min(out));
-            // SAFETY: rows t0..t1 of `y` and scratch block `ti` belong to this task only.
-            let yt = std::slice::from_raw_parts_mut(yp.0.add(t0 * w8), (t1 - t0) * w8);
-            let scratch = std::slice::from_raw_parts_mut(sp[ti].0, RC * k);
-            for (ci, yc) in yt.chunks_mut(RC * w8).enumerate() {
-                let r0 = t0 + ci * RC;
-                let nr = yc.len() / w8;
-                match w {
-                    Weight::Full(w) => scratch[..nr * k].copy_from_slice(&w[r0 * k..(r0 + nr) * k]),
-                    Weight::Half(w) => widen_f16(&w[r0 * k..(r0 + nr) * k], &mut scratch[..nr * k]),
-                }
-                let wc = &scratch[..nr * k];
-                for k0 in (0..k).step_by(kb) {
-                    let k1 = (k0 + kb).min(k);
-                    // Two groups of 8 tokens against six weight rows: 12 accumulators, the two
-                    // x vectors in registers, weights broadcast from memory (fastest shape on Zen 3).
-                    let mut c = 0;
-                    while c < w8 {
-                        let (wp, xp, yp) = (wc.as_ptr(), x.as_ptr().add(c), yc.as_mut_ptr().add(c));
-                        if w8 - c >= 16 {
-                            rows_kernel::<6, 2>(wp, nr, k, k0, k1, xp, w8, yp);
-                            c += 16;
-                        } else {
-                            rows_kernel::<12, 1>(wp, nr, k, k0, k1, xp, w8, yp);
-                            c += 8;
-                        }
+            for p in t * BATCH..((t + 1) * BATCH).min(w.panels) {
+                // SAFETY: panel `p` owns its rows of `y`, task `t` its scratch block.
+                let wp = match (&w.full, &w.half) {
+                    (Some(f), _) => f[p * size..(p + 1) * size].as_ptr(),
+                    (_, Some(h)) => {
+                        let s = std::slice::from_raw_parts_mut(sp[t].0, size);
+                        widen_f16(&h[p * size..(p + 1) * size], s);
+                        s.as_ptr()
                     }
+                    _ => unreachable!(),
+                };
+                for g in 0..groups {
+                    gemm(wp, x.as_ptr().add(g * k * LANES), yp.0.add((g * rows + p * ROWS) * LANES), k);
                 }
             }
         });
@@ -273,117 +283,166 @@ impl FastReader {
     unsafe fn forward(&self, ids: &[u32], wk: &mut Work) -> (Vec<f32>, usize) {
         let tt = std::time::Instant::now();
         let (n, h) = (ids.len(), self.hidden);
-        let w8 = n.div_ceil(8) * 8;
+        let groups = n.div_ceil(LANES);
         let (nh, hd) = (self.heads, h / self.heads);
-        let half = hd / 2;
-        let Work { x, y, qkv, att, o, m, g, scratch } = wk;
-        // Embeddings, feature-major (padding lanes are zero and stay zero).
+        let Work { x, y, qkv, att, o, m, g, scratch, heads } = wk;
+        heads.resize_with(nh, Vec::new);
+        // Embeddings (padding lanes are zero and stay out of every result).
         y.clear();
-        y.resize(h * w8, 0.0);
+        y.resize(groups * h * LANES, 0.0);
         for (t, &id) in ids.iter().enumerate() {
             let e = &self.emb[id as usize * h..(id as usize + 1) * h];
-            for f in 0..h { *y.get_unchecked_mut(f * w8 + t) = e[f]; }
+            let base = t / LANES * h * LANES + t % LANES;
+            for (f, v) in e.iter().enumerate() { y[base + f * LANES] = *v; }
         }
-        layer_norm(y, &self.emb_norm, w8, self.eps, x);
-        // Rotary tables for this length: [half][w8].
-        let (mut cos, mut sin) = (vec![0f32; half * w8], vec![0f32; half * w8]);
-        for t in 0..n { for j in 0..half { cos[j * w8 + t] = self.cos[t * half + j]; sin[j * w8 + t] = self.sin[t * half + j]; } }
-        let scale = (hd as f32).powf(-0.5);
+        layer_norm(y, &self.emb_norm, self.eps, x);
         for (li, l) in self.layers.iter().enumerate() {
             match &l.attn_norm {
-                Some(w) => { layer_norm(x, w, w8, self.eps, y); self.linear(&l.qkv, y, h, w8, qkv, scratch); }
-                None => self.linear(&l.qkv, x, h, w8, qkv, scratch),
+                Some(w) => { layer_norm(x, w, self.eps, y); self.linear(&l.qkv, y, groups, qkv, scratch); }
+                None => self.linear(&l.qkv, x, groups, qkv, scratch),
             }
-            // Rotary on q and k rows: (a, b) -> (a cos - b sin, b cos + a sin).
-            for part in 0..2 {
-                for hh in 0..nh {
-                    for j in 0..half {
-                        let a = (part * h + hh * hd + j) * w8;
-                        let b = a + half * w8;
-                        for t in 0..w8 {
-                            let (xa, xb, c, s) = (*qkv.get_unchecked(a + t), *qkv.get_unchecked(b + t), *cos.get_unchecked(j * w8 + t), *sin.get_unchecked(j * w8 + t));
-                            *qkv.get_unchecked_mut(a + t) = xa * c - xb * s;
-                            *qkv.get_unchecked_mut(b + t) = xb * c + xa * s;
-                        }
-                    }
-                }
-            }
-            let local = li % self.global_every != 0 && n > self.window + 1;
+            let window = if li % self.global_every != 0 { self.window } else { usize::MAX };
             let ta = std::time::Instant::now();
-            att.resize(h * w8, 0.0);
-            let (qk, window, ap) = (&*qkv, self.window, Ptr(att.as_mut_ptr()));
+            att.resize(groups * h * LANES, 0.0);
+            let (qp, ap, hp) = (Ptr(qkv.as_mut_ptr()), Ptr(att.as_mut_ptr()), Ptr(heads.as_mut_ptr() as *mut f32));
             self.pool.run(nh, &|hh| {
-                let ap = ap;
-                // SAFETY: head `hh` owns rows hh*hd..(hh+1)*hd of `att`.
-                let o = std::slice::from_raw_parts_mut(ap.0.add(hh * hd * w8), hd * w8);
-                attention_head(&qk[hh * hd * w8..], &qk[(h + hh * hd) * w8..], &qk[(2 * h + hh * hd) * w8..], o, n, w8, hd, scale, if local { window } else { usize::MAX });
+                let (qp, ap, hp) = (qp, ap, hp);
+                // SAFETY: head `hh` owns its features of `qkv` and `att` and its scratch block.
+                self.attention(hh, qp.0, ap.0, &mut *(hp.0 as *mut Vec<f32>).add(hh), n, groups, hd, window);
             });
             PROF[1].fetch_add(ta.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            self.linear(&l.attn_out, att, h, w8, o, scratch);
+            self.linear(&l.attn_out, att, groups, o, scratch);
             add_assign(x, o);
-            layer_norm(x, &l.mlp_norm, w8, self.eps, y);
-            self.linear(&l.mlp_in, y, h, w8, m, scratch);
-            g.resize(self.inter * w8, 0.0);
-            let (gp, mm, per) = (Ptr(g.as_mut_ptr()), &*m, (self.inter.div_ceil(self.threads)) * w8);
-            let total = self.inter * w8;
-            self.pool.run(total.div_ceil(per), &|i| {
+            layer_norm(x, &l.mlp_norm, self.eps, y);
+            self.linear(&l.mlp_in, y, groups, m, scratch);
+            const PARTS: usize = 4;
+            g.resize(groups * self.inter * LANES, 0.0);
+            let (gp, mm, inter) = (Ptr(g.as_mut_ptr()), &*m, self.inter);
+            self.pool.run(groups * PARTS, &|t| {
                 let gp = gp;
-                let (a, b) = (i * per, ((i + 1) * per).min(total));
-                // SAFETY: elements a..b of `g` belong to this task only.
-                geglu(&mm[a..b], &mm[total + a..total + b], std::slice::from_raw_parts_mut(gp.0.add(a), b - a));
+                let (gr, a, b) = (t / PARTS, t % PARTS * inter / PARTS, (t % PARTS + 1) * inter / PARTS);
+                let (at, len) = (2 * gr * inter, (b - a) * LANES);
+                // SAFETY: rows a..b of group `gr` belong to this task only.
+                geglu(&mm[(at + a) * LANES..][..len], &mm[(at + inter + a) * LANES..][..len], std::slice::from_raw_parts_mut(gp.0.add((gr * inter + a) * LANES), len));
             });
-            self.linear(&l.mlp_out, g, self.inter, w8, o, scratch);
+            self.linear(&l.mlp_out, g, groups, o, scratch);
             add_assign(x, o);
         }
-        layer_norm(x, &self.final_norm, w8, self.eps, y);
-        self.linear(&self.proj, y, h, w8, o, scratch);
-        self.linear(&self.weight, y, h, w8, m, scratch);
-        let (p, wl) = (&*o, &*m);
+        layer_norm(x, &self.final_norm, self.eps, y);
+        self.linear(&self.proj, y, groups, o, scratch);
+        self.linear(&self.weight, y, groups, m, scratch);
+        let logit = |t: usize| m[t / LANES * ROWS * LANES + t % LANES];
         let keep: Vec<usize> = (0..n).filter(|&t| !self.special.contains(&ids[t])).collect();
-        let mx = keep.iter().map(|&t| wl[t]).fold(f32::NEG_INFINITY, f32::max);
-        let ws: Vec<f32> = keep.iter().map(|&t| (wl[t] - mx).exp()).collect();
+        let mx = keep.iter().map(|&t| logit(t)).fold(f32::NEG_INFINITY, f32::max);
+        let ws: Vec<f32> = keep.iter().map(|&t| (logit(t) - mx).exp()).collect();
         let sum: f32 = ws.iter().sum();
         let mut out = vec![0f32; keep.len() * self.dims];
         for (r, (&t, &wt)) in keep.iter().zip(&ws).enumerate() {
             let row = &mut out[r * self.dims..(r + 1) * self.dims];
+            let at = t / LANES * self.proj.rows();
             let mut sq = 0f32;
-            for (d, v) in row.iter_mut().enumerate() { *v = p[d * w8 + t]; sq += *v * *v; }
+            for (d, v) in row.iter_mut().enumerate() { *v = o[(at + d) * LANES + t % LANES]; sq += *v * *v; }
             let f = wt / sum / sq.sqrt().max(1e-12);
             row.iter_mut().for_each(|v| *v *= f);
         }
         PROF[2].fetch_add(tt.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         (out, keep.len())
     }
-}
 
-/// R weight rows at a time against G groups of 8 tokens, features k0..k1:
-/// y[o][lanes] += sum_k w[o][k] * x[k][lanes].
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn rows_kernel<const R: usize, const G: usize>(w: *const f32, nrows: usize, k: usize, k0: usize, k1: usize, x: *const f32, stride: usize, y: *mut f32) {
-    let mut r0 = 0;
-    while r0 + R <= nrows {
-        let mut s = [[_mm256_setzero_ps(); G]; R];
-        if k0 != 0 { for r in 0..R { for g in 0..G { s[r][g] = _mm256_loadu_ps(y.add((r0 + r) * stride + 8 * g)); } } }
-        for kk in k0..k1 {
-            let xk = x.add(kk * stride);
-            for r in 0..R {
-                let b = _mm256_broadcast_ss(&*w.add((r0 + r) * k + kk));
-                for g in 0..G { s[r][g] = _mm256_fmadd_ps(_mm256_loadu_ps(xk.add(8 * g)), b, s[r][g]); }
+    /// One attention head: att[g][head*hd+j][t1] = sum_t2 v[j][t2] * softmax_t2(q_t1 . k_t2).
+    /// `window`: keys further than this from the query are masked (usize::MAX = none).
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attention(&self, head: usize, qkv: *mut f32, att: *mut f32, buf: &mut Vec<f32>, n: usize, groups: usize, hd: usize, window: usize) {
+        let (h, half) = (self.hidden, hd / 2);
+        // This head's features in part 0 (q), 1 (k) or 2 (v) of group `g`.
+        let at = |g: usize, part: usize| qkv.add((g * 3 * h + part * h + head * hd) * LANES);
+        for g in 0..groups {
+            let (c, s) = (&self.cos[g * half * LANES..][..half * LANES], &self.sin[g * half * LANES..][..half * LANES]);
+            for part in 0..2 { rotate(at(g, part), at(g, part).add(half * LANES), c, s); }
+        }
+        let (kp, vp) = (n.div_ceil(ROWS), hd.div_ceil(ROWS));
+        let sizes = [kp * hd * ROWS, vp * n * ROWS, kp * ROWS * LANES, vp * ROWS * LANES];
+        buf.clear();
+        buf.resize(sizes.iter().sum(), 0.0);
+        let (keys, rest) = buf.split_at_mut(sizes[0]);
+        let (vals, rest) = rest.split_at_mut(sizes[1]);
+        let (p, out) = rest.split_at_mut(sizes[2]);
+        // Keys and values packed as weight panels.
+        let scale = (hd as f32).powf(-0.5);
+        for t in 0..n {
+            let (k, v) = (at(t / LANES, 1).add(t % LANES), at(t / LANES, 2).add(t % LANES));
+            let kd = &mut keys[t / ROWS * hd * ROWS..][..hd * ROWS];
+            for j in 0..hd {
+                kd[j * ROWS + t % ROWS] = *k.add(j * LANES) * scale;
+                vals[(j / ROWS * n + t) * ROWS + j % ROWS] = *v.add(j * LANES);
             }
         }
-        for r in 0..R { for g in 0..G { _mm256_storeu_ps(y.add((r0 + r) * stride + 8 * g), s[r][g]); } }
-        r0 += R;
-    }
-    while r0 < nrows {
-        let mut s = [_mm256_setzero_ps(); G];
-        if k0 != 0 { for g in 0..G { s[g] = _mm256_loadu_ps(y.add(r0 * stride + 8 * g)); } }
-        for kk in k0..k1 {
-            let b = _mm256_broadcast_ss(&*w.add(r0 * k + kk));
-            for g in 0..G { s[g] = _mm256_fmadd_ps(_mm256_loadu_ps(x.add(kk * stride + 8 * g)), b, s[g]); }
+        for g in 0..groups {
+            for i in 0..kp { gemm(keys.as_ptr().add(i * hd * ROWS), at(g, 0), p.as_mut_ptr().add(i * ROWS * LANES), hd); }
+            if n - 1 > window {
+                for t2 in 0..n {
+                    for l in 0..LANES {
+                        // Lanes past the text keep the last tokens in reach so that no lane is empty.
+                        if (g * LANES + l).min(n - 1).abs_diff(t2) > window { p[t2 * LANES + l] = f32::NEG_INFINITY; }
+                    }
+                }
+            }
+            softmax_cols(&mut p[..n * LANES]);
+            for i in 0..vp { gemm(vals.as_ptr().add(i * n * ROWS), p.as_ptr(), out.as_mut_ptr().add(i * ROWS * LANES), n); }
+            std::ptr::copy_nonoverlapping(out.as_ptr(), att.add((g * h + head * hd) * LANES), hd * LANES);
         }
-        for g in 0..G { _mm256_storeu_ps(y.add(r0 * stride + 8 * g), s[g]); }
-        r0 += 1;
+    }
+}
+
+/// y[r][lane] = sum_k w[k][r] * x[k][lane], for ROWS rows and LANES lanes.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm(mut w: *const f32, mut x: *const f32, y: *mut f32, k: usize) {
+    let mut s = [[_mm256_setzero_ps(); 2]; ROWS];
+    for _ in 0..k {
+        let (a, b) = (_mm256_loadu_ps(x), _mm256_loadu_ps(x.add(8)));
+        for (r, s) in s.iter_mut().enumerate() {
+            let v = _mm256_broadcast_ss(&*w.add(r));
+            s[0] = _mm256_fmadd_ps(a, v, s[0]);
+            s[1] = _mm256_fmadd_ps(b, v, s[1]);
+        }
+        w = w.add(ROWS);
+        x = x.add(LANES);
+    }
+    for (r, s) in s.iter().enumerate() {
+        _mm256_storeu_ps(y.add(r * LANES), s[0]);
+        _mm256_storeu_ps(y.add(r * LANES + 8), s[1]);
+    }
+}
+
+/// (a, b) = (a cos - b sin, b cos + a sin).
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rotate(a: *mut f32, b: *mut f32, c: &[f32], s: &[f32]) {
+    for i in (0..c.len()).step_by(8) {
+        let (va, vb) = (_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i)));
+        let (vc, vs) = (_mm256_loadu_ps(c.as_ptr().add(i)), _mm256_loadu_ps(s.as_ptr().add(i)));
+        _mm256_storeu_ps(a.add(i), _mm256_fmsub_ps(va, vc, _mm256_mul_ps(vb, vs)));
+        _mm256_storeu_ps(b.add(i), _mm256_fmadd_ps(vb, vc, _mm256_mul_ps(va, vs)));
+    }
+}
+
+/// Softmax over the rows of p[rows][LANES], each lane on its own.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn softmax_cols(p: &mut [f32]) {
+    for half in [0, 8] {
+        let at = |r: usize| r * LANES + half;
+        let rows = p.len() / LANES;
+        let q = p.as_mut_ptr();
+        let mut mx = _mm256_set1_ps(f32::NEG_INFINITY);
+        for r in 0..rows { mx = _mm256_max_ps(mx, _mm256_loadu_ps(q.add(at(r)))); }
+        let mut sum = _mm256_setzero_ps();
+        for r in 0..rows {
+            let e = exp_ps(_mm256_sub_ps(_mm256_loadu_ps(q.add(at(r))), mx));
+            sum = _mm256_add_ps(sum, e);
+            _mm256_storeu_ps(q.add(at(r)), e);
+        }
+        let inv = _mm256_div_ps(_mm256_set1_ps(1.0), sum);
+        for r in 0..rows { _mm256_storeu_ps(q.add(at(r)), _mm256_mul_ps(_mm256_loadu_ps(q.add(at(r))), inv)); }
     }
 }
 
@@ -397,19 +456,24 @@ unsafe fn widen_f16(src: &[u16], dst: &mut [f32]) {
     for i in n..src.len() { dst[i] = half::f16::from_bits(src[i]).to_f32(); }
 }
 
-/// LayerNorm without bias over the feature axis of a feature-major buffer, into `y`.
+/// LayerNorm without bias over the features of every group, into `y`.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn layer_norm(x: &[f32], w: &[f32], w8: usize, eps: f32, y: &mut Vec<f32>) {
-    let f = x.len() / w8;
-    let (mut mean, mut var) = ([0f32; MAX_LEN], [0f32; MAX_LEN]);
-    let (mean, var) = (&mut mean[..w8], &mut var[..w8]);
-    for r in x.chunks_exact(w8) { for t in 0..w8 { *mean.get_unchecked_mut(t) += *r.get_unchecked(t); } }
-    mean.iter_mut().for_each(|m| *m /= f as f32);
-    for r in x.chunks_exact(w8) { for t in 0..w8 { let c = *r.get_unchecked(t) - *mean.get_unchecked(t); *var.get_unchecked_mut(t) += c * c; } }
-    var.iter_mut().for_each(|v| *v = 1.0 / (*v / f as f32 + eps).sqrt());
+unsafe fn layer_norm(x: &[f32], w: &[f32], eps: f32, y: &mut Vec<f32>) {
     y.resize(x.len(), 0.0);
-    for ((r, o), &wf) in x.chunks_exact(w8).zip(y.chunks_exact_mut(w8)).zip(w) {
-        for t in 0..w8 { *o.get_unchecked_mut(t) = (*r.get_unchecked(t) - *mean.get_unchecked(t)) * *var.get_unchecked(t) * wf; }
+    let inv = _mm256_set1_ps(1.0 / w.len() as f32);
+    for (xg, yg) in x.chunks_exact(w.len() * LANES).zip(y.chunks_exact_mut(w.len() * LANES)) {
+        for half in [0, 8] {
+            let get = |f: usize| _mm256_loadu_ps(xg.as_ptr().add(f * LANES + half));
+            let (mut mean, mut var) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            for f in 0..w.len() { mean = _mm256_add_ps(mean, get(f)); }
+            mean = _mm256_mul_ps(mean, inv);
+            for f in 0..w.len() { let c = _mm256_sub_ps(get(f), mean); var = _mm256_fmadd_ps(c, c, var); }
+            let r = _mm256_div_ps(_mm256_set1_ps(1.0), _mm256_sqrt_ps(_mm256_fmadd_ps(var, inv, _mm256_set1_ps(eps))));
+            for (f, wf) in w.iter().enumerate() {
+                let v = _mm256_mul_ps(_mm256_mul_ps(_mm256_sub_ps(get(f), mean), r), _mm256_set1_ps(*wf));
+                _mm256_storeu_ps(yg.as_mut_ptr().add(f * LANES + half), v);
+            }
+        }
     }
 }
 
@@ -458,45 +522,5 @@ unsafe fn geglu(a: &[f32], b: &[f32], out: &mut [f32]) {
         let one_plus = _mm256_blendv_ps(_mm256_sub_ps(s(2.0), e), e, u);
         let g = _mm256_mul_ps(_mm256_mul_ps(s(0.5), x), one_plus);
         _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_mul_ps(g, _mm256_loadu_ps(b.as_ptr().add(i))));
-    }
-}
-
-/// One attention head. q, k, v: [hd][w8] feature-major (already rotated); o: [hd][w8].
-/// `window`: keys further than this from the query are masked (usize::MAX = none).
-#[target_feature(enable = "avx2,fma")]
-unsafe fn attention_head(q: &[f32], k: &[f32], v: &[f32], o: &mut [f32], n: usize, w8: usize, hd: usize, scale: f32, window: usize) {
-    // pt[t2][t1] = softmax_t2(scale * q_t1 . k_t2), stored transposed.
-    let mut pt = vec![0f32; n * w8];
-    let mut s = vec![0f32; w8];
-    for t1 in 0..n {
-        s.iter_mut().for_each(|x| *x = 0.0);
-        for j in 0..hd {
-            let qv = _mm256_set1_ps(*q.get_unchecked(j * w8 + t1) * scale);
-            for t in (0..w8).step_by(8) {
-                let a = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k.as_ptr().add(j * w8 + t)), _mm256_loadu_ps(s.as_ptr().add(t)));
-                _mm256_storeu_ps(s.as_mut_ptr().add(t), a);
-            }
-        }
-        let ok = |t2: usize| t2 < n && t1.abs_diff(t2) <= window;
-        let mx = (0..n).filter(|&t| ok(t)).map(|t| s[t]).fold(f32::NEG_INFINITY, f32::max);
-        let mv = _mm256_set1_ps(mx);
-        for t in (0..w8).step_by(8) {
-            _mm256_storeu_ps(s.as_mut_ptr().add(t), exp_ps(_mm256_sub_ps(_mm256_loadu_ps(s.as_ptr().add(t)), mv)));
-        }
-        let mut sum = 0f32;
-        for t in 0..w8 { if ok(t) { sum += s[t]; } else { s[t] = 0.0; } }
-        let inv = 1.0 / sum;
-        for t2 in 0..n { *pt.get_unchecked_mut(t2 * w8 + t1) = s[t2] * inv; }
-    }
-    // o[j][t1] = sum_t2 v[j][t2] * pt[t2][t1]
-    for j in 0..hd {
-        let or = o.as_mut_ptr().add(j * w8);
-        for t in (0..w8).step_by(8) { _mm256_storeu_ps(or.add(t), _mm256_setzero_ps()); }
-        for t2 in 0..n {
-            let vv = _mm256_set1_ps(*v.get_unchecked(j * w8 + t2));
-            for t in (0..w8).step_by(8) {
-                _mm256_storeu_ps(or.add(t), _mm256_fmadd_ps(vv, _mm256_loadu_ps(pt.as_ptr().add(t2 * w8 + t)), _mm256_loadu_ps(or.add(t))));
-            }
-        }
     }
 }
