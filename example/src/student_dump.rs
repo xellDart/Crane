@@ -1,4 +1,5 @@
 //! student_dump <model_dir> <list.txt> <out.bin|-> : per image u32 n, u32 d, then n*d bf16.
+//! AUTO_ORIENT=0.9 turns pages upright first when the detector is that sure.
 //! Decoding runs ahead on a worker thread; prints wall and GPU-side time per page.
 use crane_core::models::page_student::{Page, PageStudent};
 use std::io::Write;
@@ -6,7 +7,9 @@ use std::sync::{mpsc, Arc};
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let dev = candle_core::Device::new_cuda(0)?;
-    let m = Arc::new(PageStudent::load(&a[1], &dev)?);
+    let mut m = PageStudent::load(&a[1], &dev)?;
+    m.set_auto_orient(std::env::var("AUTO_ORIENT").ok().and_then(|v| v.parse().ok()));
+    let m = Arc::new(m);
     let list: Vec<String> = std::fs::read_to_string(&a[2])?.lines().filter(|l| !l.is_empty()).map(String::from).collect();
     if std::env::var("GELU_CHECK").is_ok() {
         let (e, t) = m.gelu_check(&m.prepare(&list[0])?)?;

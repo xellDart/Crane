@@ -5,6 +5,7 @@
 //! Weights come from a safetensors file with f32 tensors (layer scales already folded
 //! into `proj` / `fc2`) plus a `config.json`.
 
+use crate::utils::page_orient::{turn_rgb, PageOrient, Turn};
 use crate::fused_ops::{self as fo, lt::{lt_linear, LtWeight}};
 use candle_core::{DType, Device, Result, Tensor};
 use std::collections::HashMap;
@@ -24,6 +25,8 @@ pub struct Page {
     pub rgb: Vec<u8>,
     pub h: usize,
     pub w: usize,
+    /// The turn applied to put the page upright, when auto-orient is on and it was needed.
+    pub turn: Option<Turn>,
 }
 
 impl Drop for Page {
@@ -57,6 +60,7 @@ pub struct PageStudent {
     min_pixels: usize,
     grid: Mutex<HashMap<(usize, usize), Tensor>>,
     uploader: Mutex<fo::Uploader>,
+    orient: Option<(PageOrient, f32)>,
 }
 
 /// JPEG data goes through `utils::jpeg`, which reproduces libjpeg-turbo (and so Pillow) bit for
@@ -147,7 +151,14 @@ impl PageStudent {
             dim, heads: n("heads")?, mix_dim: n("mix_dim")?, mix_heads: n("mix_heads")?, patch: n("patch")?,
             max_pixels: n("max_pixels")?, min_pixels: n("min_pixels")?,
             grid: Mutex::new(HashMap::new()), uploader: Mutex::new(fo::Uploader::default()),
+            orient: None,
         })
+    }
+
+    /// Turn sideways and upside-down pages upright before encoding them, when the detector is
+    /// at least `min_confidence` sure (0..1). `None` (the default) encodes pages as they come.
+    pub fn set_auto_orient(&mut self, min_confidence: Option<f32>) {
+        self.orient = min_confidence.map(|c| (PageOrient::new(), c));
     }
 
     /// Target (height, width): multiples of 2*patch inside the pixel budget.
@@ -177,7 +188,7 @@ impl PageStudent {
 
     /// Decode and resize one encoded image (CPU).
     pub fn prepare_bytes(&self, bytes: &[u8]) -> Result<Page> {
-        let (raw, ih, iw) = match decode_jpeg(bytes) {
+        let (mut raw, mut ih, mut iw) = match decode_jpeg(bytes) {
             Some(x) => x,
             None => {
                 let img = image::load_from_memory(bytes).map_err(|e| candle_core::Error::Msg(format!("cannot decode image: {e}")))?.to_rgb8();
@@ -185,6 +196,16 @@ impl PageStudent {
                 (img.into_raw(), ih, iw)
             }
         };
+        let mut turn = None;
+        if let Some((net, min)) = &self.orient {
+            let t = net.detect(&raw, ih, iw);
+            if t.quarters != 0 && t.confidence >= *min {
+                let mut turned = crate::utils::bufpool::take(0);
+                (ih, iw) = turn_rgb(&raw, ih, iw, t.quarters, &mut turned);
+                crate::utils::bufpool::give(std::mem::replace(&mut raw, turned));
+                turn = Some(t);
+            }
+        }
         let (h, w) = self.target_size(ih, iw);
         // Same pixels as the Pillow resize the model was trained with.
         let rgb = if (h, w) == (ih, iw) {
@@ -198,7 +219,7 @@ impl PageStudent {
         if let Ok(p) = std::env::var("CRANE_DUMP_RGB") {
             std::fs::write(p, &rgb)?;
         }
-        Ok(Page { rgb, h, w })
+        Ok(Page { rgb, h, w, turn })
     }
 
     /// Position rows for a (gh, gw) patch grid in 2x2-window order, f32 on the device.

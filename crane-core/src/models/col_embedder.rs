@@ -82,6 +82,20 @@ impl ColEmbedder {
         }
     }
 
+    /// Turn sideways and upside-down pages upright before encoding them, when the detector is at
+    /// least `min_confidence` sure; `None` turns it off (the default). Only the page student
+    /// supports it: returns whether the setting was applied.
+    pub fn set_auto_orient(&mut self, min_confidence: Option<f32>) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Student(m) => {
+                m.set_auto_orient(min_confidence);
+                true
+            }
+            _ => min_confidence.is_none(),
+        }
+    }
+
     pub fn encode_images<P: AsRef<Path> + Sync>(&mut self, image_paths: &[P]) -> Result<Vec<Tensor>> {
         match self {
             Self::Ops(m) => m.encode_images(image_paths),

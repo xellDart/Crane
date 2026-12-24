@@ -61,6 +61,11 @@ impl PageStudentEmb {
         }
     }
 
+    /// See `PageStudent::set_auto_orient`.
+    pub fn set_auto_orient(&mut self, min_confidence: Option<f32>) {
+        self.student.set_auto_orient(min_confidence);
+    }
+
     pub fn encode_images<P: AsRef<Path> + Sync>(&mut self, image_paths: &[P]) -> Result<Vec<Tensor>> {
         self.encode_with(image_paths.len(), |i| {
             let p = image_paths[i].as_ref();
@@ -98,6 +103,9 @@ impl PageStudentEmb {
             // On error `rx` is dropped by the early return, which stops the workers.
             for (i, page) in rx {
                 let page = page.map_err(|e| anyhow::anyhow!("image {i}: {e}"))?;
+                if let Some(t) = page.turn {
+                    println!("page_student: page turned {} degrees to read it upright (confidence {:.2})", 90 * t.quarters as u32, t.confidence);
+                }
                 out[i] = Some(self.student.encode(&page)?);
             }
             Ok(())

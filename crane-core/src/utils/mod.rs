@@ -2,6 +2,7 @@ pub mod image_utils;
 pub mod bufpool;
 pub mod jpeg;
 pub mod maxsim;
+pub mod page_orient;
 pub mod resample;
 pub mod spin_pool;
 

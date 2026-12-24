@@ -61,6 +61,10 @@ path = "src/student_dump.rs"
 required-features = ["cuda"]
 
 [[bin]]
+name = "orient_check"
+path = "src/orient_check.rs"
+
+[[bin]]
 name = "reader_dump"
 path = "src/reader_dump.rs"
 
